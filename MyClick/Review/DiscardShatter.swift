@@ -9,21 +9,22 @@ import CoreImage.CIFilterBuiltins
 /// in place. The pixelation scale is computed relative to image width (~24 blocks across) so
 /// the blocks are clearly visible regardless of photo resolution. No movement during this beat.
 ///
-/// Beat 2 (~0.55 s): the now-blocky image floats upward, shrinks, and fades into the ether.
-/// A gentle per-tile drift adds soft particle texture.
+/// Beat 2 (~0.55 s): the now-blocky image pours DOWNWARD toward the trash can at the bottom,
+/// converging toward centre, shrinking and fading as the blocks reach the bin. Per-tile drift is
+/// biased downward so the mosaic reads as falling/pouring into the trash rather than dissolving.
 ///
 /// The pre-pixelated image is rendered once on appear (single shared CIContext); no per-frame
 /// Core Image work occurs during either beat.
 struct DiscardShatter: View {
     let image: CGImage
     /// The size the photo occupied in the review card. The animation renders at this size,
-    /// centred, so it lifts away from exactly where the photo was.
+    /// centred, so it pours away from exactly where the photo was.
     let displaySize: CGSize
     let onComplete: () -> Void
 
     // Beat 1: cross-fade sharp -> pixelated, in place.
     @State private var pixelateProgress: CGFloat = 0
-    // Beat 2: float up + shrink + fade.
+    // Beat 2: pour down + shrink + fade toward the bottom trash.
     @State private var dissolveProgress: CGFloat = 0
     @State private var pix: CGImage?
 
@@ -33,28 +34,34 @@ struct DiscardShatter: View {
     private static let ctx = CIContext()
 
     var body: some View {
-        ZStack {
-            // Beat 1 layer A: sharp original, fades OUT as pixelateProgress rises.
-            Image(decorative: image, scale: 1, orientation: .up)
-                .resizable()
-                .scaledToFit()
-                .frame(width: displaySize.width, height: displaySize.height)
-                .opacity(1 - pixelateProgress)
+        GeometryReader { geo in
+            // How far the group travels downward in beat 2: from the card centre to just above the
+            // bottom edge (where the Discard/trash glyph sits, ~120 pt up). Device-tunable.
+            let pourDistance = max(0, geo.size.height / 2 - 120)
+            ZStack {
+                // Beat 1 layer A: sharp original, fades OUT as pixelateProgress rises.
+                Image(decorative: image, scale: 1, orientation: .up)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: displaySize.width, height: displaySize.height)
+                    .opacity(1 - pixelateProgress)
 
-            // Beat 1 layer B / Beat 2 source: the chunky-pixelated version, tiled for drift.
-            if let pix {
-                ForEach(0..<(tiles * tiles), id: \.self) { idx in
-                    tile(idx, image: pix)
+                // Beat 1 layer B / Beat 2 source: the chunky-pixelated version, tiled for drift.
+                if let pix {
+                    ForEach(0..<(tiles * tiles), id: \.self) { idx in
+                        tile(idx, image: pix)
+                    }
+                    .opacity(pixelateProgress)   // fades IN during beat 1; stays opaque through beat 2
                 }
-                .opacity(pixelateProgress)   // fades IN during beat 1; stays opaque through beat 2
             }
+            .frame(width: displaySize.width, height: displaySize.height)
+            // Beat 2 group transforms — no effect while dissolveProgress == 0 (during beat 1).
+            // The whole mosaic shrinks and slides DOWN toward the trash at the bottom.
+            .scaleEffect(1 - dissolveProgress * 0.7)
+            .offset(y: pourDistance * dissolveProgress)
+            .opacity(1 - dissolveProgress * 0.9)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)   // centre the card-sized group
         }
-        .frame(width: displaySize.width, height: displaySize.height)
-        // Beat 2 group transforms — no effect while dissolveProgress == 0 (during beat 1).
-        .scaleEffect(1 - dissolveProgress * 0.65)
-        .offset(y: -displaySize.height * 0.55 * dissolveProgress)
-        .opacity(1 - dissolveProgress)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)   // centre the card-sized group
         .onAppear {
             // Compute block size relative to image width: ~24 blocks across, so the mosaic
             // reads clearly at any resolution (avoids the "sub-pixel tiles" failure mode).
@@ -64,7 +71,7 @@ struct DiscardShatter: View {
             // Beat 1: cross-fade in place.
             withAnimation(.easeOut(duration: 0.35)) { pixelateProgress = 1 }
 
-            // Beat 2: dissolve — starts immediately after beat 1 settles.
+            // Beat 2: pour down — starts immediately after beat 1 settles.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
                 withAnimation(.easeIn(duration: 0.55)) { dissolveProgress = 1 }
             }
@@ -79,12 +86,13 @@ struct DiscardShatter: View {
         let col = idx % tiles, row = idx / tiles
         let size = displaySize
         let tw = size.width / CGFloat(tiles), th = size.height / CGFloat(tiles)
-        // Small per-tile drift during beat 2 gives the dissolve a soft particle texture.
-        // Each tile nudges gently up and slightly outward from centre. Kept tiny (<=18 pt) so
-        // the dominant motion is the whole group rising and shrinking, not tiles flying apart.
-        let dx = (CGFloat(col) - CGFloat(tiles - 1) / 2) / CGFloat(tiles) * dissolveProgress * 18
-        let dy = (CGFloat(row) - CGFloat(tiles - 1) / 2) / CGFloat(tiles) * dissolveProgress * 18
-              - dissolveProgress * 18
+        // Per-tile drift during beat 2 makes the mosaic read as pouring into the bin: each tile
+        // narrows horizontally toward centre and is biased DOWNWARD, so the blocks funnel into the
+        // trash rather than dissolving in place. Kept modest so the dominant motion is still the
+        // whole group sliding down and shrinking.
+        let dx = -(CGFloat(col) - CGFloat(tiles - 1) / 2) / CGFloat(tiles) * dissolveProgress * 22
+        let dy = (CGFloat(row) - CGFloat(tiles - 1) / 2) / CGFloat(tiles) * dissolveProgress * 14
+              + dissolveProgress * 22
         // Render the pre-pixelated image at card size (matching how the card shows it),
         // masked to this tile's cell.
         return Image(decorative: image, scale: 1, orientation: .up)

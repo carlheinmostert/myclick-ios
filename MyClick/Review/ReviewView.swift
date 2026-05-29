@@ -13,7 +13,10 @@ struct ReviewView: View {
     @State private var shatterImage: CGImage?     // non-nil while the discard animation plays
     @State private var exitOffset: CGSize = .zero // the outgoing card flies here, then the queue mutates
     @State private var exitScale: CGFloat = 1
-    @State private var saveGlow = false           // green edge glow riding the card as it docks to Photos
+    @State private var saveFold: CGFloat = 0       // 0 = open card, 1 = folded sliver (drives the save "fold + file")
+    @State private var saveTint = false            // green "kept" tint riding the card as it folds into the folder
+    @State private var folderBump = false          // folder target gives a small acknowledging bump on landing
+    @State private var trashBump = false           // trash target bumps as the discard pour lands
     @State private var cardSize: CGSize = UIScreen.main.bounds.size  // captured from the card's GeometryReader
     @State private var reviewedCount = 0          // controls fade once the user is fluent
     private let threshold: CGFloat = 90   // tune on device
@@ -42,11 +45,14 @@ struct ReviewView: View {
             header
             if let img = shatterImage {
                 DiscardShatter(image: img, displaySize: cardSize) {
-                    // The shatter IS the discard exit: mutate the queue only when the float finishes.
+                    // The shatter IS the discard exit: mutate the queue only when the pour lands.
                     queue.discard()
                     shatterImage = nil
                     drag = .zero
                     reviewedCount += 1
+                    // Trash target bumps as the blocks land in it.
+                    trashBump = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { trashBump = false }
                 }
                 .ignoresSafeArea()
             }
@@ -120,15 +126,19 @@ struct ReviewView: View {
                         .frame(width: r.width, height: r.height)
                         .position(x: r.midX, y: r.midY)
                 }
-                dragCue
             }
-            // Green "docking to Photos" glow rides the card as it flies left on save.
+            // Green "kept" tint washes over the card as it folds and files into the folder.
             .overlay {
                 RoundedRectangle(cornerRadius: 18)
-                    .strokeBorder(Color.green, lineWidth: 6)
-                    .opacity(saveGlow ? 0.9 : 0)
+                    .fill(Color.green)
+                    .opacity(saveTint ? 0.28 : 0)
             }
             .contentShape(Rectangle())
+            // Save fold: collapse the card width toward a thin sliver (scaleEffect x) plus a quick
+            // 3D Y-rotation, anchored to the leading edge so it appears to fold shut INTO the folder
+            // on the left. No effect at saveFold == 0 (every other action / resting state).
+            .scaleEffect(x: 1 - saveFold * 0.92, y: 1 - saveFold * 0.08, anchor: .leading)
+            .rotation3DEffect(.degrees(Double(saveFold * 72)), axis: (x: 0, y: 1, z: 0), anchor: .leading)
             .offset(x: drag.width + exitOffset.width, y: drag.height + exitOffset.height)
             .scaleEffect(exitScale)
             .rotationEffect(.degrees(Double(drag.width / 20)))
@@ -150,31 +160,12 @@ struct ReviewView: View {
             .background(.black.opacity(0.5), in: Capsule())
     }
 
-    // MARK: live destination cue while dragging
-    private var dragCue: some View {
-        let action = swipeAction(translation: drag, threshold: threshold)
-        return Group {
-            switch action {
-            case .save:    cueLabel("SAVE", .green, .leading)
-            case .discard: cueLabel("DISCARD", .red, .top)
-            case .skip:    cueLabel("SKIP", .gray, .bottom)
-            case .undo:    cueLabel("UNDO", .blue, .trailing)
-            case .none:    EmptyView()
-            }
-        }
-    }
-    private func cueLabel(_ text: String, _ color: Color, _ edge: Alignment) -> some View {
-        Text(text).font(.title.bold()).foregroundStyle(color)
-            .padding(12).background(.black.opacity(0.4), in: RoundedRectangle(cornerRadius: 10))
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: edge)
-            .padding(24)
-    }
-
     // MARK: directional gesture controls (discoverability + tap targets)
-    // Laid out around the card in their swipe directions so the layout teaches the gesture map:
-    //              [ up: Discard ]
-    // [ left: Save ]   photo   [ right: Undo ]
-    //              [ down: Skip ]
+    // Laid out around the card in their swipe directions so the layout teaches the gesture map.
+    // The glyphs are the literal targets the card animates INTO (folder at left, trash at bottom):
+    //              [ up: Skip ]
+    // [ left: Save (folder) ]   photo   [ right: Undo ]
+    //           [ down: Discard (trash) ]
     // All one accent colour; direction reads from position + label. They start prominent and
     // quieten once the user is fluent. Tapping routes through commit(_:) so taps fire the same
     // exit animation + haptics as a swipe.
@@ -186,24 +177,28 @@ struct ReviewView: View {
 
     private var directionalControls: some View {
         ZStack {
-            // up: Discard (clear of the header)
+            // up: Skip (clear of the header)
             VStack {
-                directionControl("arrow.up", "Discard", controlAccent, .discard)
+                directionControl("clock.arrow.circlepath", "Skip", controlAccent, .skip)
                     .padding(.top, 96)
                 Spacer()
             }
-            // down: Skip (above the Exposé strip area)
+            // down: Discard -> the trash can the discard pour falls into (above the Exposé strip area)
             VStack {
                 Spacer()
-                directionControl("arrow.down", "Skip", controlAccent, .skip)
+                directionControl("trash.fill", "Discard", controlAccent, .discard)
+                    .scaleEffect(trashBump ? 1.18 : 1)
+                    .animation(.spring(response: 0.25, dampingFraction: 0.5), value: trashBump)
                     .padding(.bottom, 120)
             }
-            // left: Save / right: Undo
+            // left: Save -> the folder the card folds into / right: Undo
             HStack {
-                directionControl("arrow.left", "Save", controlAccent, .save)
+                directionControl("folder.fill", "Save", controlAccent, .save)
+                    .scaleEffect(folderBump ? 1.18 : 1)
+                    .animation(.spring(response: 0.25, dampingFraction: 0.5), value: folderBump)
                     .padding(.leading, 12)
                 Spacer()
-                directionControl("arrow.right", "Undo", controlAccent, .undo)
+                directionControl("arrow.uturn.backward", "Undo", controlAccent, .undo)
                     .padding(.trailing, 12)
             }
         }
@@ -239,19 +234,33 @@ struct ReviewView: View {
         switch action {
         case .save:
             fireCommit(.success)
-            // Fly the card off-screen left with a slight shrink and a green glow, THEN save.
-            withAnimation(.easeOut(duration: 0.18)) { saveGlow = true }
-            animateExit(to: CGSize(width: -cardSize.width * 1.3, height: 0), scale: 0.85) {
-                saveGlow = false
+            // Fold + file: the card collapses to a sliver with a green "kept" tint and slides left
+            // into the folder target, which gives a small acknowledging bump as it lands. The queue
+            // mutates only in the animation completion (deferred-mutation pattern). ~0.45s.
+            saveTint = true
+            withAnimation(.easeIn(duration: 0.45)) {
+                saveFold = 1
+                exitOffset = CGSize(width: -cardSize.width * 0.42, height: 0)  // slip left toward the folder glyph
+                exitScale = 0.8
+            } completion: {
                 Task { await queue.save() }
                 reviewedCount += 1
+                // Reset card transforms (no animation) so the next card starts clean.
+                saveFold = 0
+                saveTint = false
+                exitOffset = .zero
+                exitScale = 1
+                drag = .zero
+                // Folder bump acknowledges the landing.
+                folderBump = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { folderBump = false }
             }
         case .discard:
             fireCommit(.warning)
             // The dematerialise IS the exit. Hand the obscured image to DiscardShatter; its
             // completion (in the body) mutates the queue. The live card is hidden while it plays.
-            // FALLBACK: if the float underperforms on device, replace this with an animateExit
-            // upward over ~0.25s and a plain queue.discard().
+            // FALLBACK: if the pour underperforms on device, replace this with an animateExit
+            // downward over ~0.25s and a plain queue.discard().
             if let item = queue.current, let img = queue.obscured(item) {
                 shatterImage = img
             } else {
@@ -259,8 +268,9 @@ struct ReviewView: View {
             }
         case .skip:
             fireCommit(.impact(weight: .light))
-            // Tuck the card down and shrink it (it's going to the back of the queue), THEN skip.
-            animateExit(to: CGSize(width: 0, height: cardSize.height * 0.95), scale: 0.6) {
+            // Tuck the card UP and shrink it (it's going to the back of the queue), THEN skip.
+            // Direction now matches the up gesture; motion + target polished next step.
+            animateExit(to: CGSize(width: 0, height: -cardSize.height * 0.95), scale: 0.6) {
                 queue.skip()
                 reviewedCount += 1
             }
