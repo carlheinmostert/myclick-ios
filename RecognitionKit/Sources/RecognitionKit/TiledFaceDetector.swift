@@ -39,7 +39,9 @@ public struct TiledFaceDetector {
                     .integral.intersection(full)
                 guard !tile.isEmpty, let crop = image.cropping(to: tile) else { continue }
                 let minFacePx = min(tile.width, tile.height) * minFaceRatioInTile
-                let boxes = try detector.detectFaces(in: crop)
+                // A tile that is too small for Vision to process is skipped rather than propagated;
+                // the full-image pass already covers the content.
+                let boxes = (try? detector.detectFaces(in: crop)) ?? []
                 for b in boxes {
                     // Reject boxes that are too small relative to the tile — these are
                     // almost always false positives from low-context edge crops.

@@ -23,9 +23,7 @@ struct ViewfinderView: View {
                             .font(.title2).foregroundStyle(.white).frame(width: 56, height: 56)
                     }
                     Spacer()
-                    Button {
-                        Task { await model.shutter() }
-                    } label: {
+                    Button { model.shutter() } label: {
                         Circle().fill(.white).frame(width: 72, height: 72)
                             .overlay(Circle().stroke(.black.opacity(0.2), lineWidth: 2))
                     }
@@ -43,6 +41,15 @@ struct ViewfinderView: View {
                 .padding(.horizontal, 6).padding(.vertical, 3)
                 .background(.black.opacity(0.4), in: Capsule())
                 .padding(.trailing, 14).padding(.bottom, 52)
+        }
+        .overlay(alignment: .topLeading) {
+            if model.processingCount > 0 {
+                HStack(spacing: 6) {
+                    ProgressView().tint(.white)
+                    Text("Preparing \(model.processingCount)").font(.caption).foregroundStyle(.white)
+                }
+                .padding(8).background(.black.opacity(0.4), in: Capsule()).padding(12)
+            }
         }
         .onAppear { model.start() }
         .onDisappear { model.stop() }

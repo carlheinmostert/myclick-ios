@@ -8,6 +8,7 @@ import RecognitionKit
 final class ViewfinderModel: NSObject, ObservableObject {
     @Published var displayImage: CGImage?
     @Published var lastError: String?
+    @Published var processingCount: Int = 0
 
     let store: RosterStore
     let camera = CameraSession()
@@ -22,7 +23,7 @@ final class ViewfinderModel: NSObject, ObservableObject {
         let obscurer = FaceObscurer()
         self.processor = FrameProcessor(pipeline: pipeline, obscurer: obscurer)
         self.captureService = CaptureService(
-            processor: FrameProcessor(pipeline: pipeline, obscurer: obscurer),
+            processor: CaptureProcessor(detector: TiledFaceDetector(), pipeline: pipeline, obscurer: obscurer),
             saver: PhotoLibrarySaver())
         super.init()
         camera.delegate = self
@@ -45,12 +46,28 @@ final class ViewfinderModel: NSObject, ObservableObject {
         rosterLock.lock(); defer { rosterLock.unlock() }; return rosterSnapshot
     }
 
-    func shutter() async {
-        do {
-            let original = try await captureFullRes()
-            try await captureService.capture(original: original, roster: currentRoster())
-        } catch {
-            await MainActor.run { self.lastError = "Couldn't take a safe photo - nothing was saved." }
+    /// Capture, then process + save on a background task so the camera stays responsive.
+    /// Multiple captures can be in flight; processingCount drives a "preparing" indicator.
+    func shutter() {
+        Task { [weak self] in
+            guard let self else { return }
+            let original: CGImage
+            do { original = try await self.captureFullRes() }
+            catch {
+                await MainActor.run { self.lastError = "Couldn't take the photo - nothing was saved." }
+                return
+            }
+            let roster = self.currentRoster()
+            await MainActor.run { self.processingCount += 1 }
+            do {
+                try await self.captureService.capture(original: original, roster: roster)
+                await MainActor.run { self.processingCount -= 1 }
+            } catch {
+                await MainActor.run {
+                    self.processingCount -= 1
+                    self.lastError = "Couldn't make a safe photo - nothing was saved."
+                }
+            }
         }
     }
 

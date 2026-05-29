@@ -24,18 +24,17 @@ struct PhotoLibrarySaver: PhotoSaving {
     }
 }
 
-/// Shutter path: process the in-memory original, save ONLY the obscured result, fail-closed.
+/// Shutter path: run the rigorous capture pipeline on the in-memory original, save ONLY the
+/// obscured result, fail-closed. The original is never written to disk.
 struct CaptureService {
     struct ProcessingFailed: Error {}
-    let processor: FrameProcessor
+    let processor: CaptureProcessor
     let saver: PhotoSaving
 
     func capture(original: CGImage, roster: [EnrolledPerson]) async throws {
-        // Fail-closed: if we cannot produce a guaranteed-obscured image, save nothing.
-        guard let obscured = processor.process(original, roster: roster) else {
+        guard let result = processor.process(original, roster: roster) else {
             throw ProcessingFailed()
         }
-        try await saver.save(obscured)
-        // `original` is a local parameter; it goes out of scope here and is never written to disk.
+        try await saver.save(result.image)
     }
 }

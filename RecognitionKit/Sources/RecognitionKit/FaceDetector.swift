@@ -7,10 +7,28 @@ public struct FaceDetector {
     /// Throws if Vision fails. Callers treat a throw as "cannot decide" and fail closed;
     /// a genuine no-face image returns an empty array (not a throw).
     public func detectFaces(in image: CGImage) throws -> [FaceBox] {
+        // Revision3 provides yaw/pitch/roll via the Neural Engine (required for enrolment pose
+        // detection). Fall back to Revision2 when the engine is absent at runtime — e.g. in the
+        // iOS Simulator (Code=9 "Could not create inference context") — so unit tests can run
+        // without device hardware. Revision2 returns nil yaw/pitch/roll; callers handle that.
+        let revision: Int
+        do {
+            let probe = VNDetectFaceRectanglesRequest()
+            probe.revision = VNDetectFaceRectanglesRequestRevision3
+            try VNImageRequestHandler(cgImage: image, orientation: .up, options: [:]).perform([probe])
+            return Self.boxes(from: probe, image: image)
+        } catch let e as NSError where e.domain == "com.apple.Vision" && e.code == 9 {
+            revision = VNDetectFaceRectanglesRequestRevision2
+        }
+        // Revision3 unavailable (no Neural Engine); retry with Revision2.
         let request = VNDetectFaceRectanglesRequest()
-        request.revision = VNDetectFaceRectanglesRequestRevision3   // provides yaw/pitch/roll
+        request.revision = revision
         let handler = VNImageRequestHandler(cgImage: image, orientation: .up, options: [:])
         try handler.perform([request])
+        return Self.boxes(from: request, image: image)
+    }
+
+    private static func boxes(from request: VNDetectFaceRectanglesRequest, image: CGImage) -> [FaceBox] {
         let w = CGFloat(image.width), h = CGFloat(image.height)
         return (request.results ?? []).map { obs in
             // Vision boundingBox is normalised [0,1] with a bottom-left origin;
