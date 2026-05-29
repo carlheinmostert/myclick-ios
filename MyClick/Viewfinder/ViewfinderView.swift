@@ -21,7 +21,6 @@ private struct ShutterTrim: Shape {
         // points where a circle of `arcRadius` (centred at (centerX, trimY)) crosses y = trimY,
         // i.e. exactly +/- arcRadius from centre. So the flat lines run to centerX -/+ arcRadius.
         let leftJoin = centerX - arcRadius
-        let rightJoin = centerX + arcRadius
         // Left flat segment, into the left side of the arc.
         p.move(to: CGPoint(x: rect.minX, y: trimY))
         p.addLine(to: CGPoint(x: leftJoin, y: trimY))
@@ -32,7 +31,7 @@ private struct ShutterTrim: Shape {
                  radius: arcRadius,
                  startAngle: .degrees(180),
                  endAngle: .degrees(0),
-                 clockwise: true)
+                 clockwise: false)
         // Right flat segment to the right edge.
         p.addLine(to: CGPoint(x: rect.maxX, y: trimY))
         return p
