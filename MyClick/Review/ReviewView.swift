@@ -2,6 +2,25 @@
 import SwiftUI
 import CoreGraphics
 
+/// Captures the on-screen centre of the folder ("Save") glyph so the save animation can fly the
+/// card to the real control rather than a guessed offset. The folder control tags itself with an
+/// .anchorPreference(bounds); the ZStack resolves it against its own coordinate space.
+private struct FolderCenterKey: PreferenceKey {
+    static var defaultValue: Anchor<CGRect>? = nil
+    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
+        value = nextValue() ?? value
+    }
+}
+
+/// Captures the on-screen centre of the trash ("Discard") glyph so the discard pour can terminate
+/// exactly where the trash now sits at the bottom edge (CHANGE 2).
+private struct TrashCenterKey: PreferenceKey {
+    static var defaultValue: Anchor<CGRect>? = nil
+    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
+        value = nextValue() ?? value
+    }
+}
+
 struct ReviewView: View {
     @ObservedObject var queue: ReviewQueue
     @ObservedObject var settings: AppSettings
@@ -13,14 +32,21 @@ struct ReviewView: View {
     @State private var shatterImage: CGImage?     // non-nil while the discard animation plays
     @State private var exitOffset: CGSize = .zero // the outgoing card flies here, then the queue mutates
     @State private var exitScale: CGFloat = 1
-    @State private var saveFold: CGFloat = 0       // 0 = open card, 1 = folded sliver (drives the save "fold + file")
-    @State private var saveTint = false            // green "kept" tint riding the card as it folds into the folder
+    @State private var saveFold: CGFloat = 0       // 0 = open card, 1 = folded-flat sliver (drives the save "fold + file")
+    @State private var saveSquash: CGFloat = 0     // brief vertical squash so the fold reads as a collapse, not a slide
     @State private var folderBump = false          // folder target gives a small acknowledging bump on landing
     @State private var trashBump = false           // trash target bumps as the discard pour lands
     @State private var cardSize: CGSize = UIScreen.main.bounds.size  // captured from the card's GeometryReader
     @State private var reviewedCount = 0          // controls fade once the user is fluent
+    @State private var rootSize: CGSize = UIScreen.main.bounds.size  // ZStack size, for screen-centre math
+    @State private var folderCenter: CGPoint = .zero   // live on-screen centre of the folder glyph (CHANGE 1 target)
+    @State private var trashCenter: CGPoint = .zero    // live on-screen centre of the trash glyph (CHANGE 2 pour endpoint)
     private let threshold: CGFloat = 90   // tune on device
     private let fluentAfter = 6           // controls quieten once this many cards reviewed
+    /// How far above the bottom safe-area inset the Discard (trash) glyph sits, and where the
+    /// discard pour terminates. Both the control's `.padding(.bottom,)` and DiscardShatter's
+    /// pour endpoint read this single value so they coincide (CHANGE 2). Device-tunable.
+    static let discardTrashBottomInset: CGFloat = 12
 
     /// The action the current drag would commit to right now (drives the armed pulse).
     private var activeCue: SwipeAction { swipeAction(translation: drag, threshold: threshold) }
@@ -44,7 +70,7 @@ struct ReviewView: View {
             }
             header
             if let img = shatterImage {
-                DiscardShatter(image: img, displaySize: cardSize) {
+                DiscardShatter(image: img, displaySize: cardSize, trashCenterY: trashCenter.y) {
                     // The shatter IS the discard exit: mutate the queue only when the pour lands.
                     queue.discard()
                     shatterImage = nil
@@ -55,6 +81,27 @@ struct ReviewView: View {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { trashBump = false }
                 }
                 .ignoresSafeArea()
+            }
+        }
+        // Resolve the folder + trash glyph anchors into this ZStack's coordinate space, and track
+        // the ZStack size, so the save animation targets the real folder centre (CHANGE 1) and the
+        // discard pour terminates at the real trash centre (CHANGE 2). DiscardShatter ignores the
+        // safe area, so the resolved centre (which already includes any safe-area inset) is the
+        // authoritative endpoint shared by both.
+        .backgroundPreferenceValue(FolderCenterKey.self) { folderAnchor in
+            GeometryReader { proxy in
+                let size = proxy.size
+                let folder = folderAnchor.map { proxy[$0].center } ?? .zero
+                Color.clear
+                    .backgroundPreferenceValue(TrashCenterKey.self) { trashAnchor in
+                        let trash = trashAnchor.map { proxy[$0].center } ?? .zero
+                        Color.clear
+                            .onAppear { trashCenter = trash }
+                            .onChange(of: trash) { _, newValue in trashCenter = newValue }
+                    }
+                    .onAppear { rootSize = size; folderCenter = folder }
+                    .onChange(of: size) { _, newValue in rootSize = newValue }
+                    .onChange(of: folder) { _, newValue in folderCenter = newValue }
             }
         }
         // Armed pulse: a soft tap the instant a drag crosses into an actionable zone, so you
@@ -127,18 +174,15 @@ struct ReviewView: View {
                         .position(x: r.midX, y: r.midY)
                 }
             }
-            // Green "kept" tint washes over the card as it folds and files into the folder.
-            .overlay {
-                RoundedRectangle(cornerRadius: 18)
-                    .fill(Color.green)
-                    .opacity(saveTint ? 0.28 : 0)
-            }
             .contentShape(Rectangle())
-            // Save fold: collapse the card width toward a thin sliver (scaleEffect x) plus a quick
-            // 3D Y-rotation, anchored to the leading edge so it appears to fold shut INTO the folder
-            // on the left. No effect at saveFold == 0 (every other action / resting state).
-            .scaleEffect(x: 1 - saveFold * 0.92, y: 1 - saveFold * 0.08, anchor: .leading)
-            .rotation3DEffect(.degrees(Double(saveFold * 72)), axis: (x: 0, y: 1, z: 0), anchor: .leading)
+            // Save fold (CHANGE 1): a colourless collapse. The card folds DOWN — a brief vertical
+            // squash (saveSquash compresses height) layered with an overall shrink toward zero
+            // (saveFold), with NO 3D rotation and NO colour. Its centre is carried to the real
+            // folder glyph by exitOffset (computed from folderCenter), so the photo tucks INTO the
+            // folder as it scales away. No effect at saveFold == 0 (every other action / rest).
+            .scaleEffect(x: 1 - saveFold * 0.95,
+                         y: (1 - saveFold * 0.95) * (1 - saveSquash * 0.6),
+                         anchor: .center)
             .offset(x: drag.width + exitOffset.width, y: drag.height + exitOffset.height)
             .scaleEffect(exitScale)
             .rotationEffect(.degrees(Double(drag.width / 20)))
@@ -183,19 +227,25 @@ struct ReviewView: View {
                     .padding(.top, 96)
                 Spacer()
             }
-            // down: Discard -> the trash can the discard pour falls into (above the Exposé strip area)
+            // down: Discard -> the trash can the discard pour falls into. Sits at the very bottom
+            // edge, just above the safe-area inset (CHANGE 2). The pour in DiscardShatter is
+            // coordinated to terminate exactly here (see discardTrashBottomInset).
             VStack {
                 Spacer()
                 directionControl("trash.fill", "Discard", controlAccent, .discard)
                     .scaleEffect(trashBump ? 1.18 : 1)
                     .animation(.spring(response: 0.25, dampingFraction: 0.5), value: trashBump)
-                    .padding(.bottom, 120)
+                    // Publish this glyph's bounds so the pour terminates exactly here (CHANGE 2).
+                    .anchorPreference(key: TrashCenterKey.self, value: .bounds) { $0 }
+                    .padding(.bottom, ReviewView.discardTrashBottomInset)
             }
             // left: Save -> the folder the card folds into / right: Undo
             HStack {
                 directionControl("folder.fill", "Save", controlAccent, .save)
                     .scaleEffect(folderBump ? 1.18 : 1)
                     .animation(.spring(response: 0.25, dampingFraction: 0.5), value: folderBump)
+                    // Publish this glyph's bounds so the save animation can target it (CHANGE 1).
+                    .anchorPreference(key: FolderCenterKey.self, value: .bounds) { $0 }
                     .padding(.leading, 12)
                 Spacer()
                 directionControl("arrow.uturn.backward", "Undo", controlAccent, .undo)
@@ -234,20 +284,23 @@ struct ReviewView: View {
         switch action {
         case .save:
             fireCommit(.success)
-            // Fold + file: the card collapses to a sliver with a green "kept" tint and slides left
-            // into the folder target, which gives a small acknowledging bump as it lands. The queue
-            // mutates only in the animation completion (deferred-mutation pattern). ~0.45s.
-            saveTint = true
+            // Fold + file (CHANGE 1): the card collapses (vertical squash + overall shrink toward
+            // zero, colourless) while its centre travels to the REAL folder glyph and tucks in.
+            // The travel vector is screen-centre -> folderCenter (resolved via FolderCenterKey),
+            // so the photo lands on the folder icon rather than a fixed offset. The folder bumps to
+            // receive it; the queue mutates only in the completion (deferred-mutation). ~0.45s.
+            let target = folderTravel()
             withAnimation(.easeIn(duration: 0.45)) {
                 saveFold = 1
-                exitOffset = CGSize(width: -cardSize.width * 0.42, height: 0)  // slip left toward the folder glyph
-                exitScale = 0.8
+                saveSquash = 1
+                exitOffset = target
+                exitScale = 1
             } completion: {
                 Task { await queue.save() }
                 reviewedCount += 1
                 // Reset card transforms (no animation) so the next card starts clean.
                 saveFold = 0
-                saveTint = false
+                saveSquash = 0
                 exitOffset = .zero
                 exitScale = 1
                 drag = .zero
@@ -298,6 +351,19 @@ struct ReviewView: View {
         }
     }
 
+    /// The offset that carries the card's centre from screen-centre onto the real folder glyph.
+    /// The card fills the root ZStack, so its resting centre is the ZStack centre; the travel
+    /// vector is therefore folderCenter - rootCentre. Falls back to a left-ward slide if the
+    /// anchor hasn't resolved yet (e.g. first frame), so the save never animates to (0,0).
+    private func folderTravel() -> CGSize {
+        guard folderCenter != .zero else {
+            return CGSize(width: -rootSize.width * 0.42, height: 0)
+        }
+        let rootCenter = CGPoint(x: rootSize.width / 2, y: rootSize.height / 2)
+        return CGSize(width: folderCenter.x - rootCenter.x,
+                      height: folderCenter.y - rootCenter.y)
+    }
+
     /// Set the flavour then bump the tick so the commit `.sensoryFeedback` fires once.
     private func fireCommit(_ feedback: SensoryFeedback) {
         committedFeedback = feedback
@@ -310,4 +376,8 @@ struct ReviewView: View {
             queue.toggleFace(idx)
         }
     }
+}
+
+private extension CGRect {
+    var center: CGPoint { CGPoint(x: midX, y: midY) }
 }

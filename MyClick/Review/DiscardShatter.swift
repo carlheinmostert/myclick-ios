@@ -3,15 +3,17 @@ import SwiftUI
 import CoreImage
 import CoreImage.CIFilterBuiltins
 
-/// The discard animation plays in two distinct beats, ~0.9 s total.
+/// The discard animation plays in two distinct beats, ~0.46 s total (sped up ~50%, CHANGE 2).
 ///
-/// Beat 1 (~0.35 s, held at full size): the sharp photo cross-fades into chunky pixel blocks
+/// Beat 1 (~0.18 s, held at full size): the sharp photo cross-fades into chunky pixel blocks
 /// in place. The pixelation scale is computed relative to image width (~24 blocks across) so
 /// the blocks are clearly visible regardless of photo resolution. No movement during this beat.
 ///
-/// Beat 2 (~0.55 s): the now-blocky image pours DOWNWARD toward the trash can at the bottom,
+/// Beat 2 (~0.28 s): the now-blocky image pours DOWNWARD toward the trash can at the bottom edge,
 /// converging toward centre, shrinking and fading as the blocks reach the bin. Per-tile drift is
 /// biased downward so the mosaic reads as falling/pouring into the trash rather than dissolving.
+/// The pour terminates exactly at the trash glyph's on-screen centre (trashCenterY), which the
+/// caller resolves from the trash control's real position.
 ///
 /// The pre-pixelated image is rendered once on appear (single shared CIContext); no per-frame
 /// Core Image work occurs during either beat.
@@ -20,6 +22,9 @@ struct DiscardShatter: View {
     /// The size the photo occupied in the review card. The animation renders at this size,
     /// centred, so it pours away from exactly where the photo was.
     let displaySize: CGSize
+    /// The trash glyph's on-screen centre Y in full-screen (ignoresSafeArea) coordinates. The
+    /// pour ends here so the blocks land exactly on the trash at the bottom edge (CHANGE 2).
+    let trashCenterY: CGFloat
     let onComplete: () -> Void
 
     // Beat 1: cross-fade sharp -> pixelated, in place.
@@ -35,9 +40,15 @@ struct DiscardShatter: View {
 
     var body: some View {
         GeometryReader { geo in
-            // How far the group travels downward in beat 2: from the card centre to just above the
-            // bottom edge (where the Discard/trash glyph sits, ~120 pt up). Device-tunable.
-            let pourDistance = max(0, geo.size.height / 2 - 120)
+            // How far the group travels downward in beat 2: from the centred card to the trash
+            // glyph's real on-screen centre at the bottom edge (CHANGE 2). The group rests centred
+            // (maxHeight: .infinity), so the resting centre is geo.size.height/2; the pour distance
+            // is the gap from there to trashCenterY. Falls back to the old constant if the trash
+            // centre hasn't resolved yet.
+            let restCenterY = geo.size.height / 2
+            let pourDistance = trashCenterY > 0
+                ? max(0, trashCenterY - restCenterY)
+                : max(0, geo.size.height / 2 - 120)
             ZStack {
                 // Beat 1 layer A: sharp original, fades OUT as pixelateProgress rises.
                 Image(decorative: image, scale: 1, orientation: .up)
@@ -68,16 +79,16 @@ struct DiscardShatter: View {
             let blockScale = CGFloat(image.width) / 24
             pix = Self.pixelated(image, scale: blockScale)
 
-            // Beat 1: cross-fade in place.
-            withAnimation(.easeOut(duration: 0.35)) { pixelateProgress = 1 }
+            // Beat 1: cross-fade in place (~0.18 s, ~50% faster — CHANGE 2).
+            withAnimation(.easeOut(duration: 0.18)) { pixelateProgress = 1 }
 
-            // Beat 2: pour down — starts immediately after beat 1 settles.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                withAnimation(.easeIn(duration: 0.55)) { dissolveProgress = 1 }
+            // Beat 2: pour down (~0.28 s) — starts immediately after beat 1 settles.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                withAnimation(.easeIn(duration: 0.28)) { dissolveProgress = 1 }
             }
 
-            // Notify caller once the full sequence is done (~0.90 s total).
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.90) { onComplete() }
+            // Notify caller once the full sequence is done (~0.46 s total).
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.46) { onComplete() }
         }
         .allowsHitTesting(false)
     }
