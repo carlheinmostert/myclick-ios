@@ -3,21 +3,104 @@ import Foundation
 import CoreGraphics
 import RecognitionKit
 
-/// The rigorous, NON-real-time shutter pipeline: thorough tiled detection -> embed -> match.
-/// Produces a ReviewItem (original + per-face keep/hide decisions); obscuring is deferred to the
-/// review tray's render step. Fail-closed: detection failure returns nil (nothing enters the tray);
-/// a face that can't be embedded is marked hidden.
+/// The rigorous, NON-real-time shutter pipeline (spec sections 4-5). Unions detections from several
+/// recall passes, then per merged face: embed -> match -> keep/hide. Produces a ReviewItem (original
+/// + per-face decisions); obscuring is deferred to the review tray's render step.
+///
+/// Recall passes wired here:
+///  - Tiled detection (full + overlapping tiles) via `TiledFaceDetector` (step A).
+///  - Rotation passes: the base `FaceDetector` on a few in-plane rotations of the FULL frame, boxes
+///    mapped back to original coords (step C, this slice). Catches tilted / sideways heads.
+///  - Temporal/burst union scaffold: recent live-preview boxes can be unioned in — gated OFF behind
+///    `temporalUnionEnabled`; see `process(_:roster:recentLiveBoxes:)` for the coordinate caveat.
+///
+/// All candidate boxes are de-duplicated with one non-max-suppression pass before the embed/match
+/// decision. Fail-closed: detection failure returns nil (nothing enters the tray); a face that can't
+/// be embedded is marked hidden. Extra candidate boxes only ever cause MORE blur (safe), never less.
 struct CaptureProcessor {
     let detector: TiledFaceDetector
+    /// Base (single-pass, full-frame) detector used for the rotation passes. Distinct from the tiled
+    /// detector: rotations run on the full frame only, NOT cross-multiplied with tiling (spec 7).
+    let baseDetector: FaceDetector
     let pipeline: RecognitionPipeline
 
+    /// In-plane rotations (degrees, CCW on-screen) for the rotation passes, in addition to the
+    /// upright (0deg) tiled pass. Tunable: spec says "start 0, +/-30"; +/-90 can be appended later.
+    let rotationAngles: [Double]
+
+    /// IoU threshold for the final merge across all passes. Matches the tiled detector's default.
+    let mergeIoUThreshold: Double
+
+    /// Temporal/burst union (spec 4.4) is OFF by default. The live preview and the full-res still
+    /// are NOT proven to share an aspect/crop at runtime, so a naive scale could mis-place blur
+    /// boxes. See `process(_:roster:recentLiveBoxes:)` for the full reasoning. Flip ON only once the
+    /// live<->still mapping is verified on device.
+    let temporalUnionEnabled: Bool
+
+    init(detector: TiledFaceDetector,
+         pipeline: RecognitionPipeline,
+         baseDetector: FaceDetector = FaceDetector(),
+         rotationAngles: [Double] = [30, -30],
+         mergeIoUThreshold: Double = 0.4,
+         temporalUnionEnabled: Bool = false) {
+        self.detector = detector
+        self.baseDetector = baseDetector
+        self.pipeline = pipeline
+        self.rotationAngles = rotationAngles
+        self.mergeIoUThreshold = mergeIoUThreshold
+        self.temporalUnionEnabled = temporalUnionEnabled
+    }
+
     func process(_ image: CGImage, roster: [EnrolledPerson]) -> ReviewItem? {
-        let faces: [FaceBox]
-        do { faces = try detector.detectFaces(in: image) }
+        process(image, roster: roster, recentLiveBoxes: [])
+    }
+
+    /// - Parameter recentLiveBoxes: face boxes carried forward from recent live-preview frames,
+    ///   normalised to the live frame's [0,1] space (origin top-left). Unioned into the candidate
+    ///   set ONLY when `temporalUnionEnabled` is true. The normalisation makes the scale to the
+    ///   still resolution-independent, but it assumes the live preview and the still share aspect
+    ///   ratio and orientation. They share orientation (identical `.oriented(...)` handling in
+    ///   CameraSession) but their aspect/crop is NOT guaranteed equal across devices/formats, which
+    ///   is why the union is gated off until verified on device. Over-detection here is otherwise
+    ///   safe (fail-closed + reviewable); a mis-placed box is the one failure we will not risk.
+    func process(_ image: CGImage,
+                 roster: [EnrolledPerson],
+                 recentLiveBoxes: [CGRect]) -> ReviewItem? {
+        // 1. Tiled pass on the upright full-res frame (step A).
+        var candidates: [FaceBox]
+        do { candidates = try detector.detectFaces(in: image) }
         catch { return nil }   // detection failed -> fail closed, nothing to review
 
+        // 2. Rotation passes: detect on each in-plane rotation of the FULL frame, map back.
+        let originalSize = CGSize(width: image.width, height: image.height)
+        for angle in rotationAngles {
+            guard let rotated = ImageRotation.rotate(image, degrees: angle),
+                  let boxes = try? baseDetector.detectFaces(in: rotated.image) else { continue }
+            for b in boxes {
+                let mapped = RotatedBoxMapping.unmap(b.rect, degrees: angle,
+                                                     originalSize: originalSize,
+                                                     rotatedSize: rotated.size)
+                    .integral.intersection(CGRect(origin: .zero, size: originalSize))
+                guard !mapped.isEmpty else { continue }
+                candidates.append(FaceBox(rect: mapped, yaw: b.yaw, pitch: b.pitch, roll: b.roll))
+            }
+        }
+
+        // 3. Temporal/burst union (gated). Scale normalised live boxes into still pixel coords.
+        if temporalUnionEnabled {
+            for n in recentLiveBoxes {
+                let r = CGRect(x: n.minX * originalSize.width, y: n.minY * originalSize.height,
+                               width: n.width * originalSize.width, height: n.height * originalSize.height)
+                    .integral.intersection(CGRect(origin: .zero, size: originalSize))
+                guard !r.isEmpty else { continue }
+                candidates.append(FaceBox(rect: r))
+            }
+        }
+
+        // 4. Merge all passes into one box per face (NMS), then decide per merged face.
+        let merged = BoxMerging.nonMaxSuppress(candidates, iouThreshold: mergeIoUThreshold)
         var reviewFaces: [ReviewFace] = []
-        for f in faces {
+        for f in merged {
             let matched: Bool
             if let crop = image.cropping(to: f.rect), let embedding = try? pipeline.embed(face: crop) {
                 matched = pipeline.match(embedding, against: roster).isMatch

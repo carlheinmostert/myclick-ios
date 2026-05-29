@@ -28,4 +28,24 @@ final class CaptureProcessorTests: XCTestCase {
         XCTAssertEqual(item?.original.width, 50)   // original retained, not pre-obscured
         XCTAssertEqual(item?.faces.count, 0)        // no faces in a solid image
     }
+
+    func test_temporalUnion_offByDefault_ignoresLiveBoxes() {
+        // A solid image has no detectable faces. With temporal union OFF (default), a recent live
+        // box must NOT inject a face into the review item.
+        let proc = CaptureProcessor(detector: TiledFaceDetector(), pipeline: NoFacePipeline())
+        let liveBox = CGRect(x: 0.4, y: 0.4, width: 0.2, height: 0.2)   // normalised
+        let item = proc.process(solid(), roster: [], recentLiveBoxes: [liveBox])
+        XCTAssertEqual(item?.faces.count, 0, "temporal union must stay off by default")
+    }
+
+    func test_temporalUnion_whenEnabled_unionsLiveBoxIntoReview() {
+        // With the flag flipped on, a normalised live box is scaled into still coords and surfaces
+        // as a (fail-closed, hidden) review face — proving the scaffold plumbs through correctly.
+        let proc = CaptureProcessor(detector: TiledFaceDetector(), pipeline: NoFacePipeline(),
+                                    temporalUnionEnabled: true)
+        let liveBox = CGRect(x: 0.4, y: 0.4, width: 0.2, height: 0.2)   // -> (20,20,10,10) in 50x50
+        let item = proc.process(solid(), roster: [], recentLiveBoxes: [liveBox])
+        XCTAssertEqual(item?.faces.count, 1, "enabled temporal union should add the live box")
+        XCTAssertEqual(item?.faces.first?.isHidden, true, "unmatched -> fail-closed hidden")
+    }
 }
