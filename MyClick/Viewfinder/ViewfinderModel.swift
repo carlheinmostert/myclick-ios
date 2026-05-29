@@ -23,11 +23,13 @@ final class ViewfinderModel: NSObject, ObservableObject {
     init(threshold: Double = RecognitionConfig.matchThreshold, store: RosterStore = RosterStore()) {
         self.store = store
         let pipeline = DefaultRecognitionPipeline(threshold: threshold)
-        let obscurer = FaceObscurer()
-        self.processor = FrameProcessor(pipeline: pipeline, obscurer: obscurer)
+        // Live viewfinder: fast feathered-ellipse mask (no per-frame ML).
+        self.processor = FrameProcessor(pipeline: pipeline, obscurer: EllipseObscurer())
         self.capturePipeline = CapturePipeline(
             processor: CaptureProcessor(detector: TiledFaceDetector(), pipeline: pipeline))
-        self.reviewQueue = ReviewQueue(obscurer: obscurer, saver: PhotoLibrarySaver())
+        // Saved/review (the only artefact that leaves the device): person-segmentation head cutout,
+        // with ellipse then rectangle fallbacks built in.
+        self.reviewQueue = ReviewQueue(obscurer: SegmentationObscurer(), saver: PhotoLibrarySaver())
         super.init()
         camera.delegate = self
         refreshRoster()
