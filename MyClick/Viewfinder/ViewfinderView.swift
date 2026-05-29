@@ -17,12 +17,22 @@ struct ViewfinderView: View {
             }
             VStack {
                 Spacer()
-                Button {
-                    Task { await model.shutter() }
-                } label: {
-                    Circle().fill(.white).frame(width: 72, height: 72)
-                        .overlay(Circle().stroke(.black.opacity(0.2), lineWidth: 2))
+                HStack {
+                    Button { model.flipCamera() } label: {
+                        Image(systemName: "arrow.triangle.2.circlepath.camera")
+                            .font(.title2).foregroundStyle(.white).frame(width: 56, height: 56)
+                    }
+                    Spacer()
+                    Button {
+                        Task { await model.shutter() }
+                    } label: {
+                        Circle().fill(.white).frame(width: 72, height: 72)
+                            .overlay(Circle().stroke(.black.opacity(0.2), lineWidth: 2))
+                    }
+                    Spacer()
+                    Color.clear.frame(width: 56, height: 56)   // balances the flip button so the shutter stays centred
                 }
+                .padding(.horizontal, 28)
                 .padding(.bottom, 40)
             }
         }

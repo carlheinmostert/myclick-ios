@@ -12,7 +12,8 @@ final class EnrolmentModel: NSObject, ObservableObject {
     @Published var previewImage: CGImage?
     @Published private(set) var capturedCount: Int = 0
 
-    let camera = CameraSession()
+    // Enrolment defaults to the selfie camera so you can enrol your own face.
+    let camera = CameraSession(position: .front)
     private let pipeline: RecognitionPipeline
     private var templates: [Embedding] = []
     private let lock = NSLock()   // guards `templates` across the camera background queue

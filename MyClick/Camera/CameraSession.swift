@@ -18,22 +18,61 @@ final class CameraSession: NSObject {
     private let ciContext = CIContext()
     private var photoCompletion: ((CGImage?) -> Void)?
 
+    private(set) var position: AVCaptureDevice.Position
+    private var videoInput: AVCaptureDeviceInput?
+
     // Throttle detection to ~18fps regardless of camera frame rate.
     private var lastFrameTime: CFTimeInterval = 0
     private let minFrameInterval: CFTimeInterval = 1.0 / 18.0
 
+    init(position: AVCaptureDevice.Position = .back) {
+        self.position = position
+        super.init()
+    }
+
     func configure() {
         session.beginConfiguration()
         session.sessionPreset = .photo
-        if let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
-           let input = try? AVCaptureDeviceInput(device: device),
-           session.canAddInput(input) {
-            session.addInput(input)
-        }
+        addInput(for: position)
         videoOutput.setSampleBufferDelegate(self, queue: queue)
         if session.canAddOutput(videoOutput) { session.addOutput(videoOutput) }
         if session.canAddOutput(photoOutput) { session.addOutput(photoOutput) }
         session.commitConfiguration()
+        applyConnectionSettings()
+    }
+
+    /// Flip between front and back cameras, reapplying portrait rotation and front mirroring.
+    func switchCamera() {
+        queue.async {
+            self.session.beginConfiguration()
+            if let current = self.videoInput { self.session.removeInput(current) }
+            self.position = (self.position == .back) ? .front : .back
+            self.addInput(for: self.position)
+            self.session.commitConfiguration()
+            self.applyConnectionSettings()
+        }
+    }
+
+    private func addInput(for position: AVCaptureDevice.Position) {
+        guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: position),
+              let input = try? AVCaptureDeviceInput(device: device),
+              session.canAddInput(input) else { return }
+        session.addInput(input)
+        videoInput = input
+    }
+
+    /// Rotate preview + capture to portrait, and mirror the front camera so it reads like a selfie.
+    private func applyConnectionSettings() {
+        let mirror = (position == .front)
+        for connection in [videoOutput.connection(with: .video), photoOutput.connection(with: .video)] {
+            guard let connection else { continue }
+            // 90 degrees presents the landscape sensor upright when the phone is held in portrait.
+            if connection.isVideoRotationAngleSupported(90) { connection.videoRotationAngle = 90 }
+            if connection.isVideoMirroringSupported {
+                connection.automaticallyAdjustsVideoMirroring = false
+                connection.isVideoMirrored = mirror
+            }
+        }
     }
 
     func start() { queue.async { if !self.session.isRunning { self.session.startRunning() } } }

@@ -32,6 +32,9 @@ final class ViewfinderModel: NSObject, ObservableObject {
     func start() { camera.configure(); camera.start() }
     func stop() { camera.stop() }
 
+    /// Flip between the rear (photograph others) and front (selfie) cameras.
+    func flipCamera() { camera.switchCamera() }
+
     /// Re-snapshot the roster (call after enrolment changes it).
     func refreshRoster() {
         let r = store.all()
