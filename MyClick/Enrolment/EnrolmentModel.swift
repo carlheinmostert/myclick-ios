@@ -68,13 +68,16 @@ final class EnrolmentModel: NSObject, ObservableObject {
     /// tuned on device (flip a single comparison if "left" triggers on a right turn, etc.).
     static func matches(_ pose: EnrolmentPose, yaw: Double, pitch: Double, cameraIsFront: Bool,
                         center: Double = 0.12, turn: Double = 0.22, nod: Double = 0.16) -> Bool {
-        let y = cameraIsFront ? -yaw : yaw
+        // Tuned on device: front (mirrored) and rear cameras are mirror-opposite in yaw, and
+        // the reported pitch reads inverted, so negate it for both.
+        let y = cameraIsFront ? yaw : -yaw
+        let p = -pitch
         switch pose {
-        case .straight, .smile: return abs(y) < center && abs(pitch) < center
+        case .straight, .smile: return abs(y) < center && abs(p) < center
         case .left:  return y < -turn
         case .right: return y >  turn
-        case .up:    return pitch >  nod
-        case .down:  return pitch < -nod
+        case .up:    return p >  nod
+        case .down:  return p < -nod
         }
     }
 

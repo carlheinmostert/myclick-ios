@@ -13,20 +13,25 @@ struct EnrolmentView: View {
 
     var body: some View {
         VStack(spacing: 14) {
-            ZStack(alignment: .topTrailing) {
+            ZStack {
                 Color.black
                 if let img = model.previewImage {
-                    Image(decorative: img, scale: 1, orientation: .up).resizable().scaledToFit()
+                    Image(decorative: img, scale: 1, orientation: .up).resizable().scaledToFill()
                 } else {
                     ProgressView().tint(.white)
                 }
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 420)
+            .clipped()
+            .overlay(alignment: .topTrailing) {
                 Button { model.flipCamera() } label: {
                     Image(systemName: "arrow.triangle.2.circlepath.camera")
                         .font(.title3).foregroundStyle(.white).padding(10)
+                        .background(.black.opacity(0.35), in: Circle())
                 }
+                .padding(8)
             }
-            .frame(height: 340)
-            .clipped()
 
             Text(model.currentPose.instruction).font(.title3.weight(.semibold))
                 .multilineTextAlignment(.center)
