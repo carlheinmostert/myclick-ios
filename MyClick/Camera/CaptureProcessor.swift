@@ -13,6 +13,8 @@ import RecognitionKit
 ///    mapped back to original coords (step C, this slice). Catches tilted / sideways heads.
 ///  - Temporal/burst union scaffold: recent live-preview boxes can be unioned in — gated OFF behind
 ///    `temporalUnionEnabled`; see `process(_:roster:recentLiveBoxes:)` for the coordinate caveat.
+///  - Person-segmentation head fallback (step D, this slice): one extra full-frame Vision human-body
+///    pass; any body whose head region has no confirmed face gets that head blurred (fail-closed).
 ///
 /// All candidate boxes are de-duplicated with one non-max-suppression pass before the embed/match
 /// decision. Fail-closed: detection failure returns nil (nothing enters the tray); a face that can't
@@ -23,6 +25,10 @@ struct CaptureProcessor {
     /// detector: rotations run on the full frame only, NOT cross-multiplied with tiling (spec 7).
     let baseDetector: FaceDetector
     let pipeline: RecognitionPipeline
+    /// Human-body detector for the head fallback (step D). One extra full-frame Vision pass; injected
+    /// so tests use a fake. Fail-soft: a failed body pass returns [] and the capture proceeds on
+    /// faces alone (the body lever is additive recall, not load-bearing for a single detected face).
+    let bodyDetector: HumanBodyDetecting
 
     /// In-plane rotations (degrees, CCW on-screen) for the rotation passes, in addition to the
     /// upright (0deg) tiled pass. Tunable: spec says "start 0, +/-30"; +/-90 can be appended later.
@@ -40,12 +46,14 @@ struct CaptureProcessor {
     init(detector: TiledFaceDetector,
          pipeline: RecognitionPipeline,
          baseDetector: FaceDetector = FaceDetector(),
+         bodyDetector: HumanBodyDetecting = HumanBodyDetector(),
          rotationAngles: [Double] = [30, -30],
          mergeIoUThreshold: Double = 0.4,
          temporalUnionEnabled: Bool = false) {
         self.detector = detector
         self.baseDetector = baseDetector
         self.pipeline = pipeline
+        self.bodyDetector = bodyDetector
         self.rotationAngles = rotationAngles
         self.mergeIoUThreshold = mergeIoUThreshold
         self.temporalUnionEnabled = temporalUnionEnabled
@@ -109,6 +117,17 @@ struct CaptureProcessor {
             }
             reviewFaces.append(ReviewFace(rect: f.rect, isMatch: matched, isHidden: !matched))
         }
+
+        // 5. Person-segmentation head fallback (step D). One extra full-frame Vision body pass; for
+        // each body whose head region has no confirmed face, blur the head ("we see a person, we
+        // couldn't lock the face, so we hide where the face must be"). Blur-only: NO embed/match.
+        // Fail-soft: detectBodies returns [] on failure, so this degrades to "faces only".
+        let bodyRects = bodyDetector.detectBodies(in: image)
+        let faceRects = reviewFaces.map(\.rect)
+        for head in HeadFallback.headFallbackBoxes(bodyRects: bodyRects, faceRects: faceRects) {
+            reviewFaces.append(ReviewFace(rect: head, isMatch: false, isHidden: true))
+        }
+
         return ReviewItem(id: UUID(), original: image, faces: reviewFaces)
     }
 }

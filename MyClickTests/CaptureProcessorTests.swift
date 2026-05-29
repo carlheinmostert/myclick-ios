@@ -12,6 +12,13 @@ private struct NoFacePipeline: RecognitionPipeline {
     }
 }
 
+/// A body detector that returns a fixed set of body rects regardless of the image — lets the head
+/// fallback be exercised deterministically without Vision/hardware.
+private struct FakeBodyDetector: HumanBodyDetecting {
+    let bodies: [CGRect]
+    func detectBodies(in image: CGImage) -> [CGRect] { bodies }
+}
+
 final class CaptureProcessorTests: XCTestCase {
     private func solid() -> CGImage {
         let ctx = CGContext(data: nil, width: 50, height: 50, bitsPerComponent: 8, bytesPerRow: 200,
@@ -47,5 +54,36 @@ final class CaptureProcessorTests: XCTestCase {
         let item = proc.process(solid(), roster: [], recentLiveBoxes: [liveBox])
         XCTAssertEqual(item?.faces.count, 1, "enabled temporal union should add the live box")
         XCTAssertEqual(item?.faces.first?.isHidden, true, "unmatched -> fail-closed hidden")
+    }
+
+    // MARK: - Step D: person head fallback
+
+    func test_headFallback_bodyWithNoFace_addsHiddenHeadBox() {
+        // A solid image has no detectable faces; a fake body detector reports one person body.
+        // The head region must surface as a hidden, blur-only review face (fail-closed).
+        let body = CGRect(x: 5, y: 5, width: 30, height: 40)
+        let proc = CaptureProcessor(detector: TiledFaceDetector(), pipeline: NoFacePipeline(),
+                                    bodyDetector: FakeBodyDetector(bodies: [body]))
+        let item = proc.process(solid(), roster: [])
+        XCTAssertEqual(item?.faces.count, 1, "the body with no face yields one head fallback box")
+        let head = item?.faces.first
+        XCTAssertEqual(head?.isHidden, true, "head fallback is blur-only / fail-closed")
+        XCTAssertEqual(head?.isMatch, false, "head fallback is never matched")
+        XCTAssertEqual(head?.rect, HeadFallback.headRegion(forBody: body))
+    }
+
+    func test_headFallback_noBodies_noExtraFaces() {
+        let proc = CaptureProcessor(detector: TiledFaceDetector(), pipeline: NoFacePipeline(),
+                                    bodyDetector: FakeBodyDetector(bodies: []))
+        let item = proc.process(solid(), roster: [])
+        XCTAssertEqual(item?.faces.count, 0, "no bodies -> no head fallback boxes")
+    }
+
+    func test_headFallback_isOpaqueToTemporalUnion_stillFailSoftDefault() {
+        // The DEFAULT processor uses the real Vision body detector, which returns [] on the simulator
+        // (fail-soft). A solid image must therefore still produce zero faces by default.
+        let proc = CaptureProcessor(detector: TiledFaceDetector(), pipeline: NoFacePipeline())
+        let item = proc.process(solid(), roster: [])
+        XCTAssertEqual(item?.faces.count, 0, "default real body detector is fail-soft (empty on sim)")
     }
 }
