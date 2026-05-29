@@ -10,6 +10,17 @@ import SwiftUI
 /// - `trimY` is the flat-line height (where the straight segments sit).
 /// - `arcRadius` is the concentric arc radius (shutterRadius + a small gap).
 /// The arc is centred on the shutter centre; the flat lines meet it tangentially at `trimY`.
+/// Captures the shutter button's actual on-screen frame so the coral trim can anchor to it rather
+/// than a guessed offset (CHANGE 3) — the same anchorPreference -> overlay-coordinate-space pattern
+/// ReviewView uses for the folder/trash targets. The shutter Button tags itself with an
+/// .anchorPreference(bounds); the overlay resolves it against its own coordinate space.
+private struct ShutterCenterKey: PreferenceKey {
+    static var defaultValue: Anchor<CGRect>? = nil
+    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
+        value = nextValue() ?? value
+    }
+}
+
 private struct ShutterTrim: Shape {
     var centerX: CGFloat
     var trimY: CGFloat
@@ -68,6 +79,8 @@ struct ViewfinderView: View {
                         Circle().fill(.white).frame(width: 72, height: 72)
                             .overlay(Circle().stroke(.black.opacity(0.2), lineWidth: 2))
                     }
+                    // Publish the shutter's real frame so the coral trim hugs it on any device (CHANGE 3).
+                    .anchorPreference(key: ShutterCenterKey.self, value: .bounds) { $0 }
                     Spacer()
                     Color.clear.frame(width: 56, height: 56)   // balances the flip button so the shutter stays centred
                 }
@@ -75,23 +88,20 @@ struct ViewfinderView: View {
                 .padding(.bottom, 40)
             }
         }
-        // Coral trim line that arcs over the shutter (CHANGE 3). Overlaid on the viewport ZStack so
-        // it draws above the live frame; non-hit-testing so it never intercepts the shutter tap. The
-        // flip button and build tag stay below trimY. Geometry is tuned on device.
-        .overlay {
-            GeometryReader { geo in
-                // Shutter is horizontally centred. The shutter circle is 72pt (radius 36) and sits
-                // ~76pt above the bottom safe area (bottom padding 40 + half the 72pt circle). Place
-                // the arc concentric to it with a small gap, and run the flat trim at the shutter
-                // centre's height.
-                let safeBottom = geo.safeAreaInsets.bottom
-                let shutterRadius: CGFloat = 36
-                let shutterCenterY = geo.size.height - safeBottom - 76   // shutter centre above safe area
-                let arcRadius = shutterRadius + 10                       // concentric, small gap
-                ShutterTrim(centerX: geo.size.width / 2,
-                            trimY: shutterCenterY,
-                            arcRadius: arcRadius)
-                    .stroke(Color.brandAccent, lineWidth: 2.5)
+        // Coral trim line that arcs over the shutter (CHANGE 3). Anchored to the shutter Button's
+        // ACTUAL frame (resolved from ShutterCenterKey into the overlay's coordinate space) rather
+        // than a guessed offset, so the arc hugs the real shutter on any device. Non-hit-testing so
+        // it never intercepts the shutter tap; the flat line runs through the shutter centre and the
+        // arc is concentric, hugging the shutter top. Geometry constants are device-tunable.
+        .overlayPreferenceValue(ShutterCenterKey.self) { anchor in
+            GeometryReader { proxy in
+                if let anchor {
+                    let rect = proxy[anchor]
+                    ShutterTrim(centerX: rect.midX,
+                                trimY: rect.midY,                 // flat line through the shutter centre
+                                arcRadius: rect.width / 2 + 8)    // concentric, hugging the shutter top
+                        .stroke(Color.brandAccent, lineWidth: 2.5)
+                }
             }
             .allowsHitTesting(false)
         }
