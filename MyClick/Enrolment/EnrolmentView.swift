@@ -52,15 +52,6 @@ struct EnrolmentView: View {
             Text("\(model.captured.count)/\(EnrolmentModel.allPoses.count) captured  -  tap a tick to redo it")
                 .font(.footnote).foregroundStyle(.secondary)
 
-            VStack(spacing: 2) {
-                TextField("", text: $model.name)
-                    .multilineTextAlignment(.center)
-                    .font(.title3.weight(.semibold))
-                    .textFieldStyle(.plain)
-                DashedUnderline().frame(width: 200)
-            }
-            .padding(.horizontal)
-
             Button("Next Person") {
                 if let person = model.finishedPerson() { onSave(person); model.reset() }
             }
@@ -69,8 +60,19 @@ struct EnrolmentView: View {
 
             Spacer()
         }
-        .navigationTitle("Enroll a Person")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .principal) {
+                VStack(spacing: 1) {
+                    TextField("", text: $model.name)
+                        .multilineTextAlignment(.center)
+                        .font(.headline)
+                        .textFieldStyle(.plain)
+                        .fixedSize()
+                    DashedUnderline().frame(width: 150)
+                }
+            }
+        }
         .onAppear { model.start() }
         .onDisappear {
             if let person = model.finishedPerson() { onSave(person) }
