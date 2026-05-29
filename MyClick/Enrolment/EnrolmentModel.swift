@@ -57,6 +57,25 @@ final class EnrolmentModel: NSObject, ObservableObject {
         self.camera = CameraSession(position: .front)   // selfie by default; flip for others
         super.init()
         camera.delegate = self
+        self.name = Self.defaultName()
+    }
+
+    /// A unique-ish default label so a just-created, un-renamed person is still distinguishable.
+    /// The roster keys on a UUID, not the name, so this is for clarity, not key uniqueness.
+    static func defaultName() -> String {
+        "Member " + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(4).uppercased()
+    }
+
+    /// Clear all captured poses and start a fresh person with a new default name. Camera keeps running.
+    func reset() {
+        lock.lock()
+        templates.removeAll()
+        workingPose = .straight
+        holdCount = 0
+        lock.unlock()
+        captured = []
+        currentPose = .straight
+        name = Self.defaultName()
     }
 
     static let allPoses = EnrolmentPose.allCases

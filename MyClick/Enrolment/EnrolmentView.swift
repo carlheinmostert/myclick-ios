@@ -35,15 +35,15 @@ struct EnrolmentView: View {
 
             Text(model.currentPose.instruction).font(.title3.weight(.semibold))
                 .multilineTextAlignment(.center)
+                .foregroundStyle(.orange)
 
             HStack(spacing: 14) {
                 ForEach(EnrolmentModel.allPoses) { pose in
                     let done = model.captured.contains(pose)
                     Image(systemName: done ? "checkmark.circle.fill" : pose.iconName)
                         .font(.title2)
-                        .foregroundStyle(done ? .green : (pose == model.currentPose ? .primary : .secondary))
-                        .scaleEffect(pose == model.currentPose && !done ? 1.25 : 1.0)
-                        .animation(.easeInOut(duration: 0.2), value: model.currentPose)
+                        .foregroundStyle(done ? .green : (pose == model.currentPose ? .orange : .secondary))
+                        .symbolEffect(.pulse, options: .repeating, isActive: pose == model.currentPose && !done)
                         .onTapGesture { if done { model.redo(pose) } }   // tap a done pose to redo it
                 }
             }
@@ -52,19 +52,44 @@ struct EnrolmentView: View {
             Text("\(model.captured.count)/\(EnrolmentModel.allPoses.count) captured  -  tap a tick to redo it")
                 .font(.footnote).foregroundStyle(.secondary)
 
-            TextField("Name", text: $model.name).textFieldStyle(.roundedBorder).padding(.horizontal)
+            VStack(spacing: 2) {
+                TextField("", text: $model.name)
+                    .multilineTextAlignment(.center)
+                    .font(.title3.weight(.semibold))
+                    .textFieldStyle(.plain)
+                DashedUnderline().frame(width: 200)
+            }
+            .padding(.horizontal)
 
-            Button("Save") {
-                if let person = model.finishedPerson() { onSave(person); dismiss() }
+            Button("Next Person") {
+                if let person = model.finishedPerson() { onSave(person); model.reset() }
             }
             .buttonStyle(.borderedProminent)
-            .disabled(!EnrolmentModel.isComplete(capturedCount: model.captured.count) || model.name.isEmpty)
+            .disabled(!EnrolmentModel.isComplete(capturedCount: model.captured.count))
 
             Spacer()
         }
-        .navigationTitle("Enrol a person")
+        .navigationTitle("Enroll a Person")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { model.start() }
-        .onDisappear { model.stop() }
+        .onDisappear {
+            if let person = model.finishedPerson() { onSave(person) }
+            model.stop()
+        }
+    }
+}
+
+/// A thin dashed horizontal line — the inline-edit affordance under the name.
+struct DashedUnderline: View {
+    var body: some View {
+        GeometryReader { geo in
+            Path { p in
+                p.move(to: CGPoint(x: 0, y: geo.size.height / 2))
+                p.addLine(to: CGPoint(x: geo.size.width, y: geo.size.height / 2))
+            }
+            .stroke(style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
+            .foregroundStyle(.secondary)
+        }
+        .frame(height: 1)
     }
 }
