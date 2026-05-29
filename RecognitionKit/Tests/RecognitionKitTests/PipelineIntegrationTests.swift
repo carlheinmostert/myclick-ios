@@ -20,7 +20,7 @@ final class PipelineIntegrationTests: XCTestCase {
 
     private func embedLargestFace(_ base: String, _ pipeline: RecognitionPipeline) throws -> Embedding {
         let img = try loadFixture(base)
-        let boxes = pipeline.detectFaces(in: img)
+        let boxes = try pipeline.detectFaces(in: img)
         let largest = try XCTUnwrap(boxes.max(by: { $0.rect.width * $0.rect.height < $1.rect.width * $1.rect.height }))
         let crop = try XCTUnwrap(img.cropping(to: largest.rect))
         return try pipeline.embed(face: crop)

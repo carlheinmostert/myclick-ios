@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreImage
 import CoreGraphics
+import ImageIO
 import QuartzCore
 
 protocol CameraSessionDelegate: AnyObject {
@@ -40,8 +41,10 @@ final class CameraSession: NSObject {
 
     /// Full-resolution capture; hands the in-memory frame to the completion. Never writes to disk.
     func capturePhoto(_ completion: @escaping (CGImage?) -> Void) {
-        photoCompletion = completion
-        photoOutput.capturePhoto(with: AVCapturePhotoSettings(), delegate: self)
+        queue.async {
+            self.photoCompletion = completion
+            self.photoOutput.capturePhoto(with: AVCapturePhotoSettings(), delegate: self)
+        }
     }
 
     private func cgImage(from buffer: CMSampleBuffer) -> CGImage? {
@@ -64,10 +67,22 @@ extension CameraSession: AVCaptureVideoDataOutputSampleBufferDelegate {
 extension CameraSession: AVCapturePhotoCaptureDelegate {
     func photoOutput(_ o: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto,
                      error: Error?) {
-        defer { photoCompletion = nil }
-        guard error == nil, let cg = photo.cgImageRepresentation() else {
-            photoCompletion?(nil); return
+        let image = CameraSession.cgImage(from: photo, error: error)
+        queue.async {
+            let completion = self.photoCompletion
+            self.photoCompletion = nil
+            completion?(image)
         }
-        photoCompletion?(cg)
+    }
+
+    /// cgImageRepresentation() can be nil for some capture formats (e.g. HEIC); fall back to
+    /// decoding the file representation so the shutter does not silently fail.
+    private static func cgImage(from photo: AVCapturePhoto, error: Error?) -> CGImage? {
+        guard error == nil else { return nil }
+        if let cg = photo.cgImageRepresentation() { return cg }
+        guard let data = photo.fileDataRepresentation(),
+              let src = CGImageSourceCreateWithData(data as CFData, nil),
+              let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
+        return cg
     }
 }

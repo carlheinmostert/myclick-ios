@@ -179,11 +179,6 @@ final class MobileFaceNetEmbedder {
         self.model = loaded
         self.inputFeatureName = inputName
         self.outputFeatureName = outputName
-
-        FileHandle.standardError.write(
-            "[MobileFaceNetEmbedder] loaded — input=\(inputName) output=\(outputName) dim=\(Self.embeddingDimension)\n"
-                .data(using: .utf8) ?? Data()
-        )
     }
 
     // MARK: - Preprocessing

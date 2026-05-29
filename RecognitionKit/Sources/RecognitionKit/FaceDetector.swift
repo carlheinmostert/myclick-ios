@@ -4,14 +4,12 @@ import CoreGraphics
 public struct FaceDetector {
     public init() {}
 
-    public func detectFaces(in image: CGImage) -> [FaceBox] {
+    /// Throws if Vision fails. Callers treat a throw as "cannot decide" and fail closed;
+    /// a genuine no-face image returns an empty array (not a throw).
+    public func detectFaces(in image: CGImage) throws -> [FaceBox] {
         let request = VNDetectFaceRectanglesRequest()
         let handler = VNImageRequestHandler(cgImage: image, orientation: .up, options: [:])
-        do {
-            try handler.perform([request])
-        } catch {
-            return []  // fail-closed: no boxes rather than a wrong frame; the caller decides
-        }
+        try handler.perform([request])
         let w = CGFloat(image.width), h = CGFloat(image.height)
         return (request.results ?? []).map { obs in
             // Vision boundingBox is normalised [0,1] with a bottom-left origin;

@@ -39,8 +39,8 @@ final class EnrolmentModel: NSObject, ObservableObject {
         lock.lock(); let alreadyDone = Self.isComplete(templateCount: templates.count); lock.unlock()
         guard !alreadyDone else { return }
 
-        let faces = pipeline.detectFaces(in: frame)
-        guard Self.acceptsFrame(faceCount: faces.count),
+        guard let faces = try? pipeline.detectFaces(in: frame),
+              Self.acceptsFrame(faceCount: faces.count),
               let crop = frame.cropping(to: faces[0].rect),
               let embedding = try? pipeline.embed(face: crop) else { return }
 

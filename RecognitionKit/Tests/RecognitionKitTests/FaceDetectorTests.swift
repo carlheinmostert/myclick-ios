@@ -21,19 +21,19 @@ final class FaceDetectorTests: XCTestCase {
     }
 
     func test_detectsOneFace_inSingleFaceImage() throws {
-        let boxes = FaceDetector().detectFaces(in: try loadFixture("personA_1"))
+        let boxes = try FaceDetector().detectFaces(in: try loadFixture("personA_1"))
         XCTAssertEqual(boxes.count, 1)
     }
 
     func test_returnsEmpty_forNoFaceImage() throws {
-        let boxes = FaceDetector().detectFaces(in: try loadFixture("noface"))
+        let boxes = try FaceDetector().detectFaces(in: try loadFixture("noface"))
         XCTAssertTrue(boxes.isEmpty)
     }
 
     func test_boxesAreWithinImageBounds() throws {
         let img = try loadFixture("personA_1")
         let bounds = CGRect(x: 0, y: 0, width: img.width, height: img.height)
-        let boxes = FaceDetector().detectFaces(in: img)
+        let boxes = try FaceDetector().detectFaces(in: img)
         XCTAssertFalse(boxes.isEmpty)
         for b in boxes {
             XCTAssertTrue(bounds.contains(b.rect), "\(b.rect) escapes \(bounds)")

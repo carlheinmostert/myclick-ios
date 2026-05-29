@@ -21,7 +21,7 @@ final class EmbedderTests: XCTestCase {
     /// Detect the largest face in the fixture, crop to it, and embed — mirrors the real pipeline.
     private func embedFace(_ base: String) throws -> Embedding {
         let img = try loadFixture(base)
-        let boxes = FaceDetector().detectFaces(in: img)
+        let boxes = try FaceDetector().detectFaces(in: img)
         let largest = try XCTUnwrap(boxes.max(by: { $0.rect.width * $0.rect.height < $1.rect.width * $1.rect.height }))
         let crop = try XCTUnwrap(img.cropping(to: largest.rect))
         return try FaceEmbedder().embed(face: crop)
