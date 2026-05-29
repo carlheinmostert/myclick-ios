@@ -1,15 +1,17 @@
 import SwiftUI
 
-/// Coral trim line along the viewport bottom that arcs up and over the shutter (CHANGE 3). It runs
-/// the full width and, at the centre, lifts into a tight concentric semicircle over the shutter so
-/// the shutter "pokes through" the trim. Drawn as a Shape so it can be stroked as an overlay with
-/// `.allowsHitTesting(false)`; it never blocks the shutter tap.
+/// Coral trim that rides ON the shutter's TOP contour (CHANGE 3). Instead of a full 180deg
+/// semicircle through the shutter's equator, it draws a concentric CAP over the top: the flat lines
+/// run in from the screen edges to two endpoints sitting ABOVE the shutter centre (near the top),
+/// then a concentric arc caps over the top between them. The flat lines are tangent near the top, so
+/// the line hugs the upper contour rather than cutting across the middle. Drawn as a Shape so it can
+/// be stroked as an overlay with `.allowsHitTesting(false)`; it never blocks the shutter tap.
 ///
 /// Geometry is device-tunable (exact placement is dialled in on device):
-/// - `centerX` is the shutter centre (width / 2 from the GeometryReader).
-/// - `trimY` is the flat-line height (where the straight segments sit).
-/// - `arcRadius` is the concentric arc radius (shutterRadius + a small gap).
-/// The arc is centred on the shutter centre; the flat lines meet it tangentially at `trimY`.
+/// - `center` is the shutter centre (rect midX, midY from the resolved anchor).
+/// - `radius` is the shutter's radius (rect.width / 2).
+/// - `gap` is a small concentric offset above the shutter rim (~6).
+/// - `capHalfAngle` is how far around the top the cap spans from vertical (~55deg); larger = wider cap.
 /// Captures the shutter button's actual on-screen frame so the coral trim can anchor to it rather
 /// than a guessed offset (CHANGE 3) — the same anchorPreference -> overlay-coordinate-space pattern
 /// ReviewView uses for the folder/trash targets. The shutter Button tags itself with an
@@ -22,29 +24,35 @@ private struct ShutterCenterKey: PreferenceKey {
 }
 
 private struct ShutterTrim: Shape {
-    var centerX: CGFloat
-    var trimY: CGFloat
-    var arcRadius: CGFloat
+    var center: CGPoint
+    var radius: CGFloat
+    var gap: CGFloat = 6
+    var capHalfAngle: CGFloat = 55   // degrees from vertical that the cap spans on each side
 
     func path(in rect: CGRect) -> Path {
         var p = Path()
-        // Horizontal half-extent the arc occupies at the flat-line height: the arc rises from the
-        // points where a circle of `arcRadius` (centred at (centerX, trimY)) crosses y = trimY,
-        // i.e. exactly +/- arcRadius from centre. So the flat lines run to centerX -/+ arcRadius.
-        let leftJoin = centerX - arcRadius
-        // Left flat segment, into the left side of the arc.
-        p.move(to: CGPoint(x: rect.minX, y: trimY))
-        p.addLine(to: CGPoint(x: leftJoin, y: trimY))
-        // Concentric semicircle UP and over the shutter (centre at the shutter centre). Sweeping
-        // from 180deg to 0deg through the TOP (clockwise=false in SwiftUI's y-down space) lifts the
-        // curve above trimY so the shutter pokes through.
-        p.addArc(center: CGPoint(x: centerX, y: trimY),
-                 radius: arcRadius,
-                 startAngle: .degrees(180),
-                 endAngle: .degrees(0),
+        let ringR = radius + gap
+        let capRad = capHalfAngle * .pi / 180
+        // Cap endpoints sit ABOVE the centre, near the shutter top: y = center.y - ringR*cos(half),
+        // x = center.x -/+ ringR*sin(half). The flat lines run from the screen edges to these
+        // endpoints at that (raised) height, so they ride near the top contour, not the equator.
+        let flatY = center.y - ringR * cos(capRad)
+        let leftEnd = CGPoint(x: center.x - ringR * sin(capRad), y: flatY)
+        let rightEnd = CGPoint(x: center.x + ringR * sin(capRad), y: flatY)
+        // Left flat segment from the screen edge to the left cap endpoint.
+        p.move(to: CGPoint(x: rect.minX, y: flatY))
+        p.addLine(to: leftEnd)
+        // Concentric cap over the TOP between the endpoints. In SwiftUI's y-down space, sweeping with
+        // clockwise=false from (180 + capHalfAngle) to (-capHalfAngle) passes over the top (through
+        // 270deg = the topmost point, y < center.y), so the cap bulges UP and hugs the shutter top.
+        p.addArc(center: center,
+                 radius: ringR,
+                 startAngle: .degrees(180 + Double(capHalfAngle)),
+                 endAngle: .degrees(-Double(capHalfAngle)),
                  clockwise: false)
-        // Right flat segment to the right edge.
-        p.addLine(to: CGPoint(x: rect.maxX, y: trimY))
+        // Right flat segment from the right cap endpoint to the screen edge.
+        p.move(to: rightEnd)
+        p.addLine(to: CGPoint(x: rect.maxX, y: flatY))
         return p
     }
 }
@@ -88,18 +96,18 @@ struct ViewfinderView: View {
                 .padding(.bottom, 40)
             }
         }
-        // Coral trim line that arcs over the shutter (CHANGE 3). Anchored to the shutter Button's
-        // ACTUAL frame (resolved from ShutterCenterKey into the overlay's coordinate space) rather
-        // than a guessed offset, so the arc hugs the real shutter on any device. Non-hit-testing so
-        // it never intercepts the shutter tap; the flat line runs through the shutter centre and the
-        // arc is concentric, hugging the shutter top. Geometry constants are device-tunable.
+        // Coral trim that caps over the shutter's TOP contour (CHANGE 3). Anchored to the shutter
+        // Button's ACTUAL frame (resolved from ShutterCenterKey into the overlay's coordinate space)
+        // rather than a guessed offset, so the cap hugs the real shutter on any device. Non-hit-testing
+        // so it never intercepts the shutter tap; the flat lines ride near the top contour and the
+        // concentric cap bulges over the top, rather than crossing the shutter's middle. Geometry
+        // constants are device-tunable.
         .overlayPreferenceValue(ShutterCenterKey.self) { anchor in
             GeometryReader { proxy in
                 if let anchor {
                     let rect = proxy[anchor]
-                    ShutterTrim(centerX: rect.midX,
-                                trimY: rect.midY,                 // flat line through the shutter centre
-                                arcRadius: rect.width / 2 + 8)    // concentric, hugging the shutter top
+                    ShutterTrim(center: CGPoint(x: rect.midX, y: rect.midY),
+                                radius: rect.width / 2)
                         .stroke(Color.brandAccent, lineWidth: 2.5)
                 }
             }
