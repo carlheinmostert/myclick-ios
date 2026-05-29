@@ -2,7 +2,10 @@ import SwiftUI
 
 struct ViewfinderView: View {
     @ObservedObject var model: ViewfinderModel
+    @ObservedObject var queue: ReviewQueue
+    @ObservedObject var settings: AppSettings
     @State private var showError = false
+    @State private var showReview = false
 
     var body: some View {
         ZStack {
@@ -50,6 +53,26 @@ struct ViewfinderView: View {
                 }
                 .padding(8).background(.black.opacity(0.4), in: Capsule()).padding(12)
             }
+        }
+        .overlay(alignment: .top) {
+            if queue.count > 0 {
+                Button {
+                    showReview = true
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "tray.full.fill")
+                        Text("\(queue.count) to review")
+                    }
+                    .font(.subheadline.bold())
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .background(.blue, in: Capsule())
+                }
+                .padding(.top, 8)
+            }
+        }
+        .fullScreenCover(isPresented: $showReview) {
+            ReviewView(queue: queue, settings: settings)
         }
         .onAppear { model.start() }
         .onDisappear { model.stop() }

@@ -13,11 +13,13 @@ final class ViewfinderModel: NSObject, ObservableObject {
 
     let store: RosterStore
     let camera = CameraSession()
+    let reviewQueue: ReviewQueue
     private let processor: FrameProcessor
     private let capturePipeline: CapturePipeline
     private let rosterLock = NSLock()
     private var rosterSnapshot: [EnrolledPerson] = []
 
+    @MainActor
     init(threshold: Double = RecognitionConfig.matchThreshold, store: RosterStore = RosterStore()) {
         self.store = store
         let pipeline = DefaultRecognitionPipeline(threshold: threshold)
@@ -25,6 +27,7 @@ final class ViewfinderModel: NSObject, ObservableObject {
         self.processor = FrameProcessor(pipeline: pipeline, obscurer: obscurer)
         self.capturePipeline = CapturePipeline(
             processor: CaptureProcessor(detector: TiledFaceDetector(), pipeline: pipeline))
+        self.reviewQueue = ReviewQueue(obscurer: obscurer, saver: PhotoLibrarySaver())
         super.init()
         camera.delegate = self
         refreshRoster()
@@ -60,8 +63,12 @@ final class ViewfinderModel: NSObject, ObservableObject {
             let roster = self.currentRoster()
             await MainActor.run { self.processingCount += 1 }
             do {
-                let (_, ms) = try await self.capturePipeline.run(original: original, roster: roster)
-                await MainActor.run { self.processingCount -= 1; self.lastCaptureMs = ms }
+                let (item, ms) = try await self.capturePipeline.run(original: original, roster: roster)
+                await MainActor.run {
+                    self.processingCount -= 1
+                    self.lastCaptureMs = ms
+                    self.reviewQueue.enqueue(item)
+                }
             } catch {
                 await MainActor.run {
                     self.processingCount -= 1
