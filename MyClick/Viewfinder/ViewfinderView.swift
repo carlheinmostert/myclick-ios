@@ -36,6 +36,14 @@ struct ViewfinderView: View {
                 .padding(.bottom, 40)
             }
         }
+        .overlay(alignment: .bottomTrailing) {
+            Text(BuildInfo.label)
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.white.opacity(0.85))
+                .padding(.horizontal, 6).padding(.vertical, 3)
+                .background(.black.opacity(0.4), in: Capsule())
+                .padding(.trailing, 14).padding(.bottom, 52)
+        }
         .onAppear { model.start() }
         .onDisappear { model.stop() }
         .onChange(of: model.lastError) { _, newValue in showError = (newValue != nil) }
