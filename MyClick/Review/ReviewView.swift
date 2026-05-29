@@ -61,6 +61,12 @@ struct ReviewView: View {
                 ForEach(CardAdvanceStyle.allCases) { Text($0.label).tag($0) }
             }
             .pickerStyle(.segmented).frame(width: 160)
+            if settings.cardAdvanceStyle == .expose, queue.count > 1 {
+                UpcomingStrip(
+                    upcoming: Array(queue.items.dropFirst()),
+                    render: { item in queue.obscured(item).map { Image(decorative: $0, scale: 1, orientation: .up) } }
+                )
+            }
             Spacer()
         }
         .padding(.horizontal, 16).padding(.top, 8)
