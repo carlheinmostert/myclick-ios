@@ -29,15 +29,17 @@ final class ReviewQueueTests: XCTestCase {
         q.enqueue(item()); q.enqueue(item())
         XCTAssertEqual(q.count, 2)
         XCTAssertNotNil(q.current)
+        XCTAssertEqual(q.currentIndex, 0)
     }
 
-    func test_save_writesObscuredAndRemovesFront() async {
+    func test_save_writesObscuredAndRemovesCurrent() async {
         let saver = FakeSaver()
         let q = ReviewQueue(obscurer: PassThroughObscurer(), saver: saver)
         q.enqueue(item())
         await q.save()
         XCTAssertEqual(saver.saved.count, 1)
         XCTAssertEqual(q.count, 0)
+        XCTAssertEqual(q.currentIndex, 0)
     }
 
     func test_discard_removesWithoutSaving_andUndoRestores() async {
@@ -56,11 +58,12 @@ final class ReviewQueueTests: XCTestCase {
         let q = ReviewQueue(obscurer: PassThroughObscurer(), saver: FakeSaver())
         let a = item(); let b = item(); q.enqueue(a); q.enqueue(b)
         q.skip()
-        XCTAssertEqual(q.current?.id, b.id)   // a went to the back
+        XCTAssertEqual(q.current?.id, b.id)   // a went to the back; index 0 now points at b
         XCTAssertEqual(q.count, 2)
+        XCTAssertEqual(q.currentIndex, 0)
     }
 
-    func test_toggleFace_flipsHiddenOnFront() {
+    func test_toggleFace_flipsHiddenOnCurrent() {
         let q = ReviewQueue(obscurer: PassThroughObscurer(), saver: FakeSaver())
         q.enqueue(item())
         XCTAssertEqual(q.current?.hiddenCount, 1)
@@ -74,5 +77,86 @@ final class ReviewQueueTests: XCTestCase {
         await q.save()
         await q.undo()
         XCTAssertEqual(q.count, 0)   // save is not undoable in v1
+    }
+
+    // MARK: current-index model (CHANGE 2)
+
+    func test_jumpTo_setsCurrentIndex() {
+        let q = ReviewQueue(obscurer: PassThroughObscurer(), saver: FakeSaver())
+        let a = item(); let b = item(); let c = item()
+        q.enqueue(a); q.enqueue(b); q.enqueue(c)
+        q.jumpTo(2)
+        XCTAssertEqual(q.currentIndex, 2)
+        XCTAssertEqual(q.current?.id, c.id)
+    }
+
+    func test_jumpTo_clampsAboveRange() {
+        let q = ReviewQueue(obscurer: PassThroughObscurer(), saver: FakeSaver())
+        q.enqueue(item()); q.enqueue(item())
+        q.jumpTo(99)
+        XCTAssertEqual(q.currentIndex, 1)   // clamped to count-1
+    }
+
+    func test_jumpTo_clampsBelowRange() {
+        let q = ReviewQueue(obscurer: PassThroughObscurer(), saver: FakeSaver())
+        q.enqueue(item()); q.enqueue(item())
+        q.jumpTo(-5)
+        XCTAssertEqual(q.currentIndex, 0)   // clamped to 0
+    }
+
+    func test_jumpTo_doesNotReorder() {
+        let q = ReviewQueue(obscurer: PassThroughObscurer(), saver: FakeSaver())
+        let a = item(); let b = item(); let c = item()
+        q.enqueue(a); q.enqueue(b); q.enqueue(c)
+        q.jumpTo(2)
+        XCTAssertEqual(q.items.map(\.id), [a.id, b.id, c.id])   // tray order unchanged
+    }
+
+    func test_save_actsOnJumpedToIndex_andClamps() async {
+        let saver = FakeSaver()
+        let q = ReviewQueue(obscurer: PassThroughObscurer(), saver: saver)
+        let a = item(); let b = item(); let c = item()
+        q.enqueue(a); q.enqueue(b); q.enqueue(c)
+        q.jumpTo(1)            // point at b
+        await q.save()         // saves b
+        XCTAssertEqual(saver.saved.count, 1)
+        XCTAssertEqual(q.items.map(\.id), [a.id, c.id])   // b removed, no reorder of the rest
+        XCTAssertEqual(q.currentIndex, 1)                 // still valid; now points at c
+        XCTAssertEqual(q.current?.id, c.id)
+    }
+
+    func test_discard_actsOnJumpedToIndex_andClampsAtEnd() {
+        let q = ReviewQueue(obscurer: PassThroughObscurer(), saver: FakeSaver())
+        let a = item(); let b = item(); let c = item()
+        q.enqueue(a); q.enqueue(b); q.enqueue(c)
+        q.jumpTo(2)            // point at the last item
+        q.discard()            // discards c
+        XCTAssertEqual(q.items.map(\.id), [a.id, b.id])
+        XCTAssertEqual(q.currentIndex, 1)   // clamped from 2 -> 1 (now points at b)
+        XCTAssertEqual(q.current?.id, b.id)
+    }
+
+    func test_skip_atJumpedToIndex_keepsIndex_pointsAtNext() {
+        let q = ReviewQueue(obscurer: PassThroughObscurer(), saver: FakeSaver())
+        let a = item(); let b = item(); let c = item()
+        q.enqueue(a); q.enqueue(b); q.enqueue(c)
+        q.jumpTo(1)            // point at b
+        q.skip()              // b -> back; index 1 now points at c
+        XCTAssertEqual(q.items.map(\.id), [a.id, c.id, b.id])
+        XCTAssertEqual(q.currentIndex, 1)
+        XCTAssertEqual(q.current?.id, c.id)
+    }
+
+    func test_discardAtIndex_undoRestoresAtIndex() async {
+        let q = ReviewQueue(obscurer: PassThroughObscurer(), saver: FakeSaver())
+        let a = item(); let b = item(); let c = item()
+        q.enqueue(a); q.enqueue(b); q.enqueue(c)
+        q.jumpTo(1)            // point at b
+        q.discard()            // remove b; index clamps to 1 (points at c)
+        XCTAssertEqual(q.items.map(\.id), [a.id, c.id])
+        await q.undo()         // restore b at currentIndex (1)
+        XCTAssertEqual(q.items.map(\.id), [a.id, b.id, c.id])
+        XCTAssertEqual(q.currentIndex, 1)
+        XCTAssertEqual(q.current?.id, b.id)
     }
 }

@@ -59,10 +59,27 @@ struct ReviewView: View {
     @State private var skipCenter: CGPoint = .zero     // live on-screen centre of the Skip glyph (CHANGE 2 absorb target)
     private let threshold: CGFloat = 90   // tune on device
     private let fluentAfter = 6           // controls quieten once this many cards reviewed
-    /// How far above the bottom safe-area inset the Discard (trash) glyph sits, and where the
-    /// discard pour terminates. Both the control's `.padding(.bottom,)` and DiscardShatter's
-    /// pour endpoint read this single value so they coincide (CHANGE 2). Device-tunable.
+    /// How far above the bottom safe-area inset the Discard (trash) glyph sits in DECK mode (no
+    /// carousel), and where the discard pour terminates there. The control's `.padding(.bottom,)`
+    /// reads this so the pour endpoint (resolved from the TrashCenterKey anchor) coincides. Device-
+    /// tunable.
     static let discardTrashBottomInset: CGFloat = 12
+
+    /// The Exposé carousel band (CHANGE 1): the `UpcomingStrip` is `carouselHeight` tall and sits
+    /// `carouselBottomPad` above the safe-area bottom. The Discard control's bottom padding in Exposé
+    /// is raised to clear this band plus a gap, so Discard sits ABOVE the carousel (not embedded in
+    /// it). The pour follows automatically via the resolved trash anchor. Device-tunable.
+    static let carouselHeight: CGFloat = 64
+    static let carouselBottomPad: CGFloat = 24
+    static let discardGapAboveCarousel: CGFloat = 14
+
+    /// Bottom padding for the Discard control. In Exposé it clears the carousel band (so Discard
+    /// floats above it); in Deck mode it sits at the bottom edge.
+    private var discardBottomInset: CGFloat {
+        settings.cardAdvanceStyle == .expose
+            ? ReviewView.carouselBottomPad + ReviewView.carouselHeight + ReviewView.discardGapAboveCarousel
+            : ReviewView.discardTrashBottomInset
+    }
 
     /// Index into `pixLevels` of the "standard" block size (w/24) — the drag-end / pour-start hinge
     /// (CHANGE 2). The drag ramps the block size UP across levels 0...this (w/48 -> w/24); the pour
@@ -73,10 +90,15 @@ struct ReviewView: View {
     /// The action the current drag would commit to right now (drives the armed pulse).
     private var activeCue: SwipeAction { swipeAction(translation: drag, threshold: threshold) }
 
-    /// How far the discard well is "armed" by a downward drag, 0...1 (CHANGE 4). Reuses the
-    /// discard-pixelation mapping so the well opens in lock-step with the card pixelating. Drives
-    /// the Exposé trash island's widening so the well visibly opens as you pull a card down.
-    private var discardArming: CGFloat { discardPixelateAmount(dragHeight: drag.height, threshold: threshold) }
+    /// The cards that sit BEHIND the focus card in Deck mode (CHANGE 2: index-based). Everything in
+    /// the tray except the current item, in tray order starting just after it, so the deck shows the
+    /// items the user will reach next rather than always the head of the queue.
+    private var deckBehind: [ReviewItem] {
+        guard queue.items.indices.contains(queue.currentIndex) else { return Array(queue.items.dropFirst()) }
+        let after = queue.items[(queue.currentIndex + 1)...]
+        let before = queue.items[..<queue.currentIndex]
+        return Array(after) + Array(before)
+    }
 
     var body: some View {
         ZStack {
@@ -84,25 +106,27 @@ struct ReviewView: View {
             if queue.count > 0 {
                 CardStackBackground(
                     style: settings.cardAdvanceStyle,
-                    upcoming: Array(queue.items.dropFirst()),
+                    upcoming: deckBehind,
                     render: { item in queue.obscured(item).map { Image(decorative: $0, scale: 1, orientation: .up) } }
                 )
             }
             if let item = queue.current {
                 // Hide the live card while the shatter plays, so we don't see it sitting under the burst.
                 if shatterImage == nil { card(for: item) }
-                // Exposé carousel (CHANGE 4): one continuous full-width strip across the bottom band,
-                // rendered BEFORE directionalControls so it scrolls BEHIND the solid trash island.
-                // Thumbnails pass behind the island pill and are cleanly occluded (Dynamic-Island
-                // style). Deck mode adds nothing here.
+                // Exposé carousel (CHANGE 2): the bottom SCRUBBER. Pinned at the very bottom, it shows
+                // every item still in the tray with the current one ringed; dragging along it jumps the
+                // big review card to whichever photo you land on (no reorder). Deck mode adds nothing
+                // here.
                 if settings.cardAdvanceStyle == .expose, queue.count > 1 {
                     VStack {
                         Spacer()
                         UpcomingStrip(
-                            upcoming: Array(queue.items.dropFirst()),
-                            render: { item in queue.obscured(item).map { Image(decorative: $0, scale: 1, orientation: .up) } }
+                            items: queue.items,
+                            currentIndex: queue.currentIndex,
+                            render: { item in queue.obscured(item).map { Image(decorative: $0, scale: 1, orientation: .up) } },
+                            onScrub: { queue.jumpTo($0) }
                         )
-                        .padding(.bottom, 24)
+                        .padding(.bottom, ReviewView.carouselBottomPad)
                     }
                 }
                 directionalControls
@@ -323,17 +347,18 @@ struct ReviewView: View {
                     .padding(.top, 96)
                 Spacer()
             }
-            // down: Discard -> the trash can the discard pour falls into. Sits at the very bottom
-            // edge, just above the safe-area inset (CHANGE 2). The pour in DiscardShatter is
-            // coordinated to terminate exactly here (see discardTrashBottomInset).
+            // down: Discard -> the trash can the discard pour falls into. In Deck mode it sits at the
+            // very bottom edge; in Exposé it floats ABOVE the carousel (CHANGE 1 revert of the trash
+            // island). The pour in DiscardShatter terminates at the resolved TrashCenterKey anchor,
+            // so it follows wherever this control lands (see discardBottomInset).
             VStack {
                 Spacer()
                 trashControl
                     .scaleEffect(trashBump ? 1.18 : 1)
                     .animation(.spring(response: 0.25, dampingFraction: 0.5), value: trashBump)
-                    // Publish this glyph's bounds so the pour terminates exactly here (CHANGE 2).
+                    // Publish this glyph's bounds so the pour terminates exactly here.
                     .anchorPreference(key: TrashCenterKey.self, value: .bounds) { $0 }
-                    .padding(.bottom, ReviewView.discardTrashBottomInset)
+                    .padding(.bottom, discardBottomInset)
             }
             // left: Save -> the folder the card folds into / right: Undo
             HStack {
@@ -368,34 +393,12 @@ struct ReviewView: View {
         .buttonStyle(.plain)
     }
 
-    /// The Discard target. In Deck mode it is the plain translucent control. In Exposé it becomes
-    /// the fixed "trash island" (CHANGE 4): a SOLID, opaque pill that fully occludes the carousel
-    /// thumbnails scrolling behind it, with a reserved well that WIDENS as the user drags a card
-    /// down (driven by `discardArming`) so the well visibly opens as you pull down, then settles.
-    @ViewBuilder
+    /// The Discard target. The same plain translucent control in BOTH modes (CHANGE 1: the Exposé
+    /// "trash island" special-case is reverted). In Exposé it sits ABOVE the carousel (its bottom
+    /// padding clears the strip); in Deck mode it sits at the bottom edge. The discard pour reads the
+    /// resolved TrashCenterKey anchor, so it follows wherever this control lands.
     private var trashControl: some View {
-        if settings.cardAdvanceStyle == .expose {
-            // Extra horizontal padding opens the well as the drag deepens: a modest gap at rest
-            // (8pt) widening up to ~26pt at full arm, so thumbnails are pushed further behind the
-            // island the more you pull down. SOLID dark fill (not translucent) so thumbnails passing
-            // behind are cleanly occluded, Dynamic-Island style.
-            let wellPad = 8 + discardArming * 18
-            Button { commit(.discard) } label: {
-                VStack(spacing: 4) {
-                    Image(systemName: "trash.fill").font(.title3.bold())
-                    Text("Discard").font(.caption2.bold())
-                }
-                .foregroundStyle(controlAccent)
-                .padding(.horizontal, 12 + wellPad).padding(.vertical, 10)
-                .background(
-                    Capsule().fill(Color(white: 0.08))   // solid, fully occluding island fill
-                )
-            }
-            .buttonStyle(.plain)
-            .animation(.spring(response: 0.3, dampingFraction: 0.7), value: discardArming)
-        } else {
-            directionControl("trash.fill", "Discard", controlAccent, .discard)
-        }
+        directionControl("trash.fill", "Discard", controlAccent, .discard)
     }
 
     // MARK: gestures

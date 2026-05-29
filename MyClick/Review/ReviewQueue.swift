@@ -2,12 +2,17 @@
 import SwiftUI
 import CoreGraphics
 
-/// The private in-app review tray. Holds pending items in memory (never to disk). The front item
-/// is the current card. Save renders the obscured image and writes it to Photos; discard destroys;
-/// skip rotates to the back; undo restores the last discarded/skipped card (not saves).
+/// The private in-app review tray. Holds pending items in memory (never to disk). `currentIndex`
+/// points at the card under review; the carousel can scrub it to any item still in the tray
+/// (jump-to-review, no reorder). Save renders the obscured image and writes it to Photos; discard
+/// destroys; skip rotates to the back; undo restores the last discarded/skipped card (not saves).
 @MainActor
 final class ReviewQueue: ObservableObject {
     @Published private(set) var items: [ReviewItem] = []
+    /// The index of the card under review. The carousel scrubber jumps this around (no reorder); all
+    /// ops (save/discard/skip/toggleFace) act on `items[currentIndex]`. Kept clamped to a valid index
+    /// after every removal so it always points at a sensible next item.
+    @Published private(set) var currentIndex: Int = 0
 
     private let obscurer: ImageObscuring
     private let saver: PhotoSaving
@@ -20,7 +25,7 @@ final class ReviewQueue: ObservableObject {
         self.saver = saver
     }
 
-    var current: ReviewItem? { items.first }
+    var current: ReviewItem? { items.indices.contains(currentIndex) ? items[currentIndex] : nil }
     var count: Int { items.count }
 
     func enqueue(_ item: ReviewItem) { items.append(item) }
@@ -28,53 +33,88 @@ final class ReviewQueue: ObservableObject {
     /// Obscured render of an item (for display and save). Nil if rendering fails.
     func obscured(_ item: ReviewItem) -> CGImage? { obscuredImage(for: item, using: obscurer) }
 
-    /// Flip a face's hide/show state on the front card (tap-to-fix).
+    /// Flip a face's hide/show state on the current card (tap-to-fix).
     func toggleFace(_ index: Int) {
-        guard !items.isEmpty, items[0].faces.indices.contains(index) else { return }
-        items[0].faces[index].isHidden.toggle()
+        guard items.indices.contains(currentIndex), items[currentIndex].faces.indices.contains(index) else { return }
+        items[currentIndex].faces[index].isHidden.toggle()
     }
 
-    /// Render the obscured image and write it to Photos, then drop the front item. Fail-closed:
+    /// Point the review card at the item at `index` (carousel scrub / tap). Clamps to a valid index;
+    /// no reorder, no mutation of the tray.
+    func jumpTo(_ index: Int) {
+        currentIndex = clamped(index)
+    }
+
+    /// Point the review card at a specific item if it is still in the tray.
+    func select(_ item: ReviewItem) {
+        if let idx = items.firstIndex(where: { $0.id == item.id }) { currentIndex = idx }
+    }
+
+    /// Render the obscured image and write it to Photos, then drop the current item. Fail-closed:
     /// if rendering fails, nothing is saved and the item stays in the tray. Saves are not undoable.
     func save() async {
-        guard let item = items.first, let out = obscured(item) else { return }
+        guard let item = current, let out = obscured(item) else { return }
         do {
             try await saver.save(out)
-            items.removeFirst()
+            items.remove(at: currentIndex)
+            clampIndex()
             lastDispatched = nil
         } catch {
             // leave the item in the tray; the screen surfaces the error
         }
     }
 
-    /// Destroy the front item; nothing is written.
+    /// Destroy the current item; nothing is written.
     func discard() {
-        guard !items.isEmpty else { return }
-        let item = items.removeFirst()
+        guard items.indices.contains(currentIndex) else { return }
+        let item = items.remove(at: currentIndex)
+        clampIndex()
         lastDispatched = (item, .discarded)
     }
 
-    /// Move the front item to the back (decide later).
+    /// Move the current item to the back (decide later). `currentIndex` stays put so it now points at
+    /// whatever slid into this slot (or clamps to the end if it was the last item).
     func skip() {
-        guard !items.isEmpty else { return }
-        let item = items.removeFirst()
+        guard items.indices.contains(currentIndex) else { return }
+        let item = items.remove(at: currentIndex)
         items.append(item)
+        clampIndex()
         lastDispatched = (item, .skipped)
     }
 
-    /// Restore the last discarded/skipped card to the front. No-op after a save.
+    /// Restore the last discarded/skipped card at the current index and point at it. No-op after a
+    /// save. Restore position is intentionally simple (at currentIndex); exact placement is tunable.
     func undo() async {
         guard let last = lastDispatched else { return }
         switch last.disposition {
         case .discarded:
-            items.insert(last.item, at: 0)
+            let at = clamped(currentIndex)
+            items.insert(last.item, at: at)
+            currentIndex = at
         case .skipped:
+            // The skipped item went to the back; pull it back to the current index.
             if let idx = items.firstIndex(where: { $0.id == last.item.id }) {
-                let it = items.remove(at: idx); items.insert(it, at: 0)
+                let it = items.remove(at: idx)
+                let at = clamped(currentIndex)
+                items.insert(it, at: at)
+                currentIndex = at
             } else {
-                items.insert(last.item, at: 0)
+                let at = clamped(currentIndex)
+                items.insert(last.item, at: at)
+                currentIndex = at
             }
         }
         lastDispatched = nil
+    }
+
+    /// Clamp to a valid index for the current item count. Empty tray -> 0.
+    private func clamped(_ index: Int) -> Int {
+        guard !items.isEmpty else { return 0 }
+        return min(max(0, index), items.count - 1)
+    }
+
+    /// Re-clamp `currentIndex` after a mutation so it always points at a sensible item.
+    private func clampIndex() {
+        currentIndex = clamped(currentIndex)
     }
 }
