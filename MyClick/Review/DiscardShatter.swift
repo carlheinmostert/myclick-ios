@@ -40,13 +40,28 @@ struct DiscardShatter: View {
     /// the swap from the live (dragged, pixelated) card to the shatter is seamless (CHANGE 2).
     let initialOffset: CGSize
     /// Ordered FINE -> COARSE pre-rendered pixelations of `image`, rendered once in ReviewView off
-    /// the hot path. Level 0 matches the drag-down preview (seamless start); the pour cross-fades
-    /// through to the last (coarsest) level as it nears the bin. No Core Image work happens here.
+    /// the hot path. The FULL fine->coarse set is passed in; the pour consumes only the
+    /// standard-and-coarser TAIL (from `standardLevel`), starting at the standard block size to match
+    /// the released drag exactly (seamless, no pop), then cross-fading through to the coarsest level
+    /// as it nears the bin. No Core Image work happens here.
     let pixLevels: [CGImage]
+    /// Index into `pixLevels` of the "standard" block size where the released drag ended and the
+    /// pour begins (CHANGE 2). The pour ignores the finer levels below this and ramps from here
+    /// (w/24) through the coarser tail (w/13 -> w/7).
+    let standardLevel: Int
     let onComplete: () -> Void
 
     // The pour: from the release offset down to the trash, shrinking + fading, coarsening.
     @State private var dissolveProgress: CGFloat = 0
+
+    /// The standard-and-coarser tail of `pixLevels` the pour cross-fades through (CHANGE 2). The
+    /// finer drag-only levels below `standardLevel` are ignored. Clamped so an out-of-range
+    /// `standardLevel` (or a short set) degrades safely to the whole set.
+    private var pourLevels: [CGImage] {
+        guard !pixLevels.isEmpty else { return [] }
+        let start = min(max(0, standardLevel), pixLevels.count - 1)
+        return Array(pixLevels[start...])
+    }
 
     var body: some View {
         GeometryReader { geo in
@@ -66,18 +81,20 @@ struct DiscardShatter: View {
             let pourDX = (endPoint.x - startPoint.x)
             let pourDY = (endPoint.y - startPoint.y)
             ZStack {
-                // Progressive coarsening (CHANGE 2): stack the pre-rendered levels finest -> coarsest
-                // and cross-fade UP through them as the pour advances. At dissolveProgress 0 only the
-                // finest level (level 0) is visible (matching the released drag preview exactly -> no
-                // density pop); as it nears the bin the coarser levels fade in over it, so the image
-                // gets chunkier the closer it gets to the trash. Each higher level renders OPAQUE on
-                // top once its window opens, so the coarsest level wins as it lands.
-                ForEach(Array(pixLevels.enumerated()), id: \.offset) { idx, level in
+                // Progressive coarsening (CHANGE 2): the pour consumes only the standard-and-coarser
+                // TAIL of the full fine->coarse set (from `standardLevel`). Stack that tail and
+                // cross-fade UP through it as the pour advances. At dissolveProgress 0 only the
+                // standard level (the drag-end block size) is visible — matching the released drag
+                // preview exactly, so there is NO density pop; as it nears the bin the coarser levels
+                // fade in over it, so the image gets chunkier the closer it gets to the trash. Each
+                // higher level renders OPAQUE on top once its window opens, so the coarsest wins as it
+                // lands.
+                ForEach(Array(pourLevels.enumerated()), id: \.offset) { idx, level in
                     Image(decorative: level, scale: 1, orientation: .up)
                         .resizable()
                         .scaledToFit()
                         .frame(width: displaySize.width, height: displaySize.height)
-                        .opacity(levelOpacity(idx, count: pixLevels.count))
+                        .opacity(levelOpacity(idx, count: pourLevels.count))
                 }
             }
             .frame(width: displaySize.width, height: displaySize.height)

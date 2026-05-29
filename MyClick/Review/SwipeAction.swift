@@ -24,3 +24,20 @@ func discardPixelateAmount(dragHeight: CGFloat, threshold: CGFloat) -> CGFloat {
     guard threshold > 0 else { return 0 }
     return min(1, max(0, dragHeight / (threshold * 1.3)))
 }
+
+/// Pick the pre-rendered pixelation level to show during the discard DRAG, and how much to blend
+/// toward the next coarser one (CHANGE 2). Given a normalised progress 0...1 across the drag and the
+/// number of selectable levels (the fine -> standard window: levels 0...stop), returns the lower
+/// index and a 0...1 blend toward index+1. At progress 0 the block size is the FINEST level (index
+/// 0); at progress 1 it lands exactly on the standard level (`stop`), where the drag ends and the
+/// pour begins. Clamped at both ends so the released drag and the pour start on the same block size.
+/// `stop` is the index of the standard level (e.g. 2 = w/24 in a 5-level [w/48, w/34, w/24, w/13,
+/// w/7] set); the drag only ever ramps across levels 0...stop.
+func discardDragLevel(progress: CGFloat, stop: Int) -> (lower: Int, blend: CGFloat) {
+    guard stop > 0 else { return (0, 0) }
+    let p = min(1, max(0, progress))
+    let scaled = p * CGFloat(stop)         // 0 ... stop
+    let lower = min(stop - 1, Int(scaled)) // last index whose window we're in (clamped so blend stays valid at p == 1)
+    let blend = min(1, max(0, scaled - CGFloat(lower)))
+    return (lower, blend)
+}

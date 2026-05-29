@@ -34,9 +34,14 @@ struct ReviewView: View {
     @State private var discardInitialOffset: CGSize = .zero  // the card's drag at the discard commit, handed to the pour (CHANGE 3)
     @State private var exitOffset: CGSize = .zero // the outgoing card flies here, then the queue mutates
     @State private var exitScale: CGFloat = 1
-    @State private var saveProgress: CGFloat = 0   // 0 = open card, 1 = folded into the folder (drives the save "fold + file" on BOTH axes)
+    @State private var exitOpacity: CGFloat = 1    // outgoing card fades slightly as it recedes (skip-to-back, CHANGE 4)
+    @State private var entryOffset: CGSize = .zero // an INCOMING card flies in from here (undo slide-in, CHANGE 5)
+    @State private var saveFoldY: CGFloat = 0      // 0 = open card, 1 = HEIGHT collapsed to a sliver (fold crease 1, CHANGE 1)
+    @State private var saveFoldX: CGFloat = 0      // 0 = open card, 1 = WIDTH collapsed to a packet (fold crease 2, CHANGE 1)
     @State private var folderBump = false          // folder target gives a small acknowledging bump on landing
     @State private var trashBump = false           // trash target bumps as the discard pour lands
+    @State private var skipBump = false            // Skip control bumps as the card tucks to the back (CHANGE 4)
+    @State private var undoBump = false            // Undo control bumps as the restored card slides in (CHANGE 5)
     @State private var cardSize: CGSize = UIScreen.main.bounds.size  // captured from the card's GeometryReader
     @State private var reviewedCount = 0          // controls fade once the user is fluent
     @State private var rootSize: CGSize = UIScreen.main.bounds.size  // ZStack size, for screen-centre math
@@ -48,6 +53,12 @@ struct ReviewView: View {
     /// discard pour terminates. Both the control's `.padding(.bottom,)` and DiscardShatter's
     /// pour endpoint read this single value so they coincide (CHANGE 2). Device-tunable.
     static let discardTrashBottomInset: CGFloat = 12
+
+    /// Index into `pixLevels` of the "standard" block size (w/24) — the drag-end / pour-start hinge
+    /// (CHANGE 2). The drag ramps the block size UP across levels 0...this (w/48 -> w/24); the pour
+    /// starts here and coarsens through the tail (w/24 -> w/13 -> w/7). One source of truth shared by
+    /// the drag preview, the level-selection mapping, and the pour.
+    static let discardStandardLevel = 2
 
     /// The action the current drag would commit to right now (drives the armed pulse).
     private var activeCue: SwipeAction { swipeAction(translation: drag, threshold: threshold) }
@@ -91,11 +102,13 @@ struct ReviewView: View {
             header
             if let img = shatterImage {
                 DiscardShatter(image: img, displaySize: cardSize, trashCenter: trashCenter,
-                               initialOffset: discardInitialOffset, pixLevels: pixLevels) {
+                               initialOffset: discardInitialOffset, pixLevels: pixLevels,
+                               standardLevel: ReviewView.discardStandardLevel) {
                     // The shatter IS the discard exit: mutate the queue only when the pour lands.
                     queue.discard()
                     shatterImage = nil
                     drag = .zero
+                    entryOffset = .zero   // ensure the next card is un-offset after a discard (CHANGE 5)
                     discardInitialOffset = .zero
                     reviewedCount += 1
                     // Trash target bumps as the blocks land in it.
@@ -175,18 +188,32 @@ struct ReviewView: View {
                         .resizable().scaledToFit()
                         .frame(width: display.width, height: display.height)
                 }
-                // Discard pre-pixelation (CHANGE 2): the FINEST pre-rendered copy (level 0)
-                // cross-fades in OVER the sharp image as the card is dragged DOWN, so the photo
-                // visibly pixelates while you pull toward the trash. Opacity is driven by drag-down
-                // distance; it is fully blocky a bit past the discard threshold. On release with
-                // .discard, the pour starts from this SAME finest level at this same offset (then
-                // coarsens toward the bin), so the hand-off is seamless. The drag feel is unchanged.
-                // Only shows when dragging down (drag.height > 0).
-                if let pix = pixLevels.first, drag.height > 0 {
-                    Image(decorative: pix, scale: 1, orientation: .up)
-                        .resizable().scaledToFit()
-                        .frame(width: display.width, height: display.height)
-                        .opacity(discardPixelateAmount(dragHeight: drag.height, threshold: threshold))
+                // Discard pre-pixelation (CHANGE 2): as the card is dragged DOWN the BLOCK SIZE ramps
+                // up FROM finer-than-standard. We pick a level across the fine -> standard window
+                // (indices 0...discardStandardLevel = w/48 ... w/24) from the normalised drag-down
+                // progress and cross-fade the bracketing levels, so the photo reads sharp -> fine
+                // blocks (w/48) -> ... -> standard (w/24) by the time it reaches the discard
+                // threshold. The whole overlay fades in over the first part of the drag (so it still
+                // emerges from the sharp image). On release with .discard, the pour starts from the
+                // SAME standard level at this same offset, so the hand-off is seamless. Only shows
+                // when dragging down (drag.height > 0).
+                if drag.height > 0, !pixLevels.isEmpty {
+                    let amount = discardPixelateAmount(dragHeight: drag.height, threshold: threshold)
+                    let sel = discardDragLevel(progress: amount, stop: ReviewView.discardStandardLevel)
+                    // Lower (current) block size, fading OUT as we blend toward the next coarser one.
+                    if pixLevels.indices.contains(sel.lower) {
+                        Image(decorative: pixLevels[sel.lower], scale: 1, orientation: .up)
+                            .resizable().scaledToFit()
+                            .frame(width: display.width, height: display.height)
+                            .opacity(amount * (1 - sel.blend))
+                    }
+                    // Upper (next coarser) block size, fading IN.
+                    if pixLevels.indices.contains(sel.lower + 1) {
+                        Image(decorative: pixLevels[sel.lower + 1], scale: 1, orientation: .up)
+                            .resizable().scaledToFit()
+                            .frame(width: display.width, height: display.height)
+                            .opacity(amount * sel.blend)
+                    }
                 }
                 // face markers
                 ForEach(Array(item.faces.enumerated()), id: \.element.id) { _, face in
@@ -200,15 +227,19 @@ struct ReviewView: View {
                 }
             }
             .contentShape(Rectangle())
-            // Save fold (CHANGE 1): a colourless BOTH-AXIS collapse. The card folds inward equally
-            // on its vertical AND horizontal axes (uniform scale) down to ~1/3 — a folded card, not
-            // a speck and not a height-only squash. NO 3D rotation, NO swivel (the .rotationEffect
-            // below reads 0 once drag is cleared), NO colour. Its centre is carried to the real
-            // folder glyph by exitOffset (computed from folderCenter), so the photo tucks INTO the
-            // folder as it folds. No effect at saveProgress == 0 (every other action / rest).
-            .scaleEffect(1 - saveProgress * 0.68, anchor: .center)   // both axes -> ~0.32
-            .offset(x: drag.width + exitOffset.width, y: drag.height + exitOffset.height)
+            // Save fold (CHANGE 1): a colourless TWO-AXIS fold (NO 3D rotation, NO swivel, NO colour).
+            // First the HEIGHT collapses to a sliver (saveFoldY -> 1: top + bottom crease to centre),
+            // then the WIDTH collapses to a packet (saveFoldX -> 1: left + right crease to centre) —
+            // two visible creases, overlapped in commit(.save) so there is no dead pause. Each axis
+            // scales independently to ~0.08, so the card reads as a folded packet, not a uniform
+            // shrink. The packet's centre is carried to the real folder glyph by exitOffset (computed
+            // from folderCenter), so it tucks INTO the folder. No effect at fold == 0 (rest / every
+            // other action). The .rotationEffect below reads 0 once drag is cleared -> no swivel.
+            .scaleEffect(x: 1 - saveFoldX * 0.92, y: 1 - saveFoldY * 0.92, anchor: .center)
+            .offset(x: drag.width + exitOffset.width + entryOffset.width,
+                    y: drag.height + exitOffset.height + entryOffset.height)
             .scaleEffect(exitScale)
+            .opacity(exitOpacity)
             .rotationEffect(.degrees(Double(drag.width / 20)))
             .gesture(dragGesture(imageSize: CGSize(width: item.original.width, height: item.original.height),
                                  display: display))
@@ -225,16 +256,17 @@ struct ReviewView: View {
     }
 
     /// Pre-render an ordered fine->coarse set of pixelated copies of the current obscured card ONCE
-    /// per item, OFF the hot path (not at release), using DiscardShatter.pixelated. Three levels at
-    /// increasing block scales: width/24 (finest, matches the drag-down preview), width/13, width/7
-    /// (coarsest, the in-bin look). The drag-down preview overlays level 0; on release the pour
-    /// starts at level 0 (seamless, no density pop) and cross-fades through to level 2 as it nears
-    /// the trash, so blockiness visibly increases into the bin. No Core Image work at release
-    /// (CHANGE 2).
+    /// per item, OFF the hot path (not at release), using DiscardShatter.pixelated. FIVE levels at
+    /// increasing block scales: w/48 (finest), w/34, w/24 (the "standard" = `discardStandardLevel`,
+    /// the drag-end / pour-start hinge), w/13, w/7 (coarsest, the in-bin look). The drag-down preview
+    /// ramps the block size UP across levels 0...standard (sharp -> w/48 -> ... -> w/24); on release
+    /// the pour starts at the standard level (seamless, no density pop) and cross-fades through the
+    /// coarser tail (w/24 -> w/13 -> w/7) as it nears the trash, so blockiness keeps increasing into
+    /// the bin. No Core Image work at release (CHANGE 2).
     private func renderPixPreview(for item: ReviewItem) {
         guard let obscured = queue.obscured(item) else { pixLevels = []; return }
         let w = CGFloat(obscured.width)
-        let scales: [CGFloat] = [w / 24, w / 13, w / 7]   // fine -> coarse
+        let scales: [CGFloat] = [w / 48, w / 34, w / 24, w / 13, w / 7]   // fine -> coarse; index 2 = standard
         pixLevels = scales.compactMap { DiscardShatter.pixelated(obscured, scale: $0) }
     }
 
@@ -262,9 +294,11 @@ struct ReviewView: View {
 
     private var directionalControls: some View {
         ZStack {
-            // up: Skip (clear of the header)
+            // up: Skip (clear of the header). Bumps as the card tucks to the back (CHANGE 4).
             VStack {
                 directionControl("clock.arrow.circlepath", "Skip", controlAccent, .skip)
+                    .scaleEffect(skipBump ? 1.18 : 1)
+                    .animation(.spring(response: 0.25, dampingFraction: 0.5), value: skipBump)
                     .padding(.top, 96)
                 Spacer()
             }
@@ -290,6 +324,8 @@ struct ReviewView: View {
                     .padding(.leading, 12)
                 Spacer()
                 directionControl("arrow.uturn.backward", "Undo", controlAccent, .undo)
+                    .scaleEffect(undoBump ? 1.18 : 1)
+                    .animation(.spring(response: 0.25, dampingFraction: 0.5), value: undoBump)
                     .padding(.trailing, 12)
             }
         }
@@ -354,24 +390,25 @@ struct ReviewView: View {
     private func commit(_ action: SwipeAction) {
         switch action {
         case .save:
-            fireCommit(.impact(flexibility: .rigid))   // crisp single tap, not the slow .success pattern
-            // Fold + file (CHANGE 1): ONE continuous motion, no swivel, no positional jump. Hand the
-            // current visual position from `drag` to `exitOffset` WITHOUT animation, and zero `drag`.
-            // The card does not move (exitOffset takes over the exact offset) and the swipe tilt snaps
-            // to 0 instantly (rotation source is now 0) -> no swivel, no jump. Then a single spring
-            // folds the card inward on BOTH axes to ~1/3 while filing into the folder. The queue
-            // mutates only in the completion (deferred-mutation). No 3D rotation, no colour.
+            fireCommit(.impact(flexibility: .rigid))   // crisp single tap
+            // Two-axis FOLD (CHANGE 1): no swivel, no positional jump. Hand the current visual offset
+            // to exitOffset and zero drag (rotation source -> 0) WITHOUT animation, so the card does
+            // not move and the swipe tilt snaps to 0 instantly. Then fold-Y runs first (height crease)
+            // and fold-X + the folder travel overlap it (width crease + file), read as two creases
+            // with no dead pause. The queue mutates only in the completion (deferred-mutation).
             var snap = Transaction(); snap.disablesAnimations = true
             withTransaction(snap) { exitOffset = drag; drag = .zero }
             let target = folderTravel()
-            withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
-                saveProgress = 1
-                exitOffset = target
-            } completion: {
+            // Fold 1 (~0.14s): collapse HEIGHT to a sliver (top+bottom crease to centre).
+            withAnimation(.easeOut(duration: 0.14)) { saveFoldY = 1 }
+            // Fold 2 (~0.20s, overlapping via .delay): collapse WIDTH to a packet AND file into the
+            // folder. The delay makes the eye read height-fold then width-fold as two creases, with no
+            // dead pause.
+            withAnimation(.easeIn(duration: 0.20).delay(0.07)) { saveFoldX = 1; exitOffset = target } completion: {
                 Task { await queue.save() }
                 reviewedCount += 1
                 var reset = Transaction(); reset.disablesAnimations = true
-                withTransaction(reset) { saveProgress = 0; exitOffset = .zero; drag = .zero }
+                withTransaction(reset) { saveFoldX = 0; saveFoldY = 0; exitOffset = .zero; entryOffset = .zero; drag = .zero }
                 folderBump = true
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { folderBump = false }
             }
@@ -390,17 +427,32 @@ struct ReviewView: View {
             }
         case .skip:
             fireCommit(.impact(weight: .light))
-            // Tuck the card UP and shrink it (it's going to the back of the queue), THEN skip.
-            // Direction now matches the up gesture; motion + target polished next step.
-            animateExit(to: CGSize(width: 0, height: -cardSize.height * 0.95), scale: 0.6) {
+            // Tuck to the BACK of the stack (CHANGE 4): the card lifts a modest amount, shrinks to
+            // roughly the back-of-deck size and fades slightly, so it reads "it goes to the back, I'll
+            // see it again" — not "it vanished". queue.skip() sends it to the back of the queue, and
+            // the Skip control bumps on arrival. Deferred mutation: the queue changes only at
+            // completion.
+            animateExit(to: CGSize(width: 0, height: -cardSize.height * 0.16),
+                        scale: 0.82, opacity: 0.85, duration: 0.32) {
                 queue.skip()
                 reviewedCount += 1
+                skipBump = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { skipBump = false }
             }
         case .undo:
             fireCommit(.selection)
-            // Keep it simple: spring the drag back and restore; the restored card just appears.
-            withAnimation(.spring(duration: 0.25)) { drag = .zero }
-            Task { await queue.undo() }
+            // Rewind (CHANGE 5): the previously-acted card slides back IN from the right edge and
+            // settles as the current card; the Undo control bumps. queue.undo() is async on a
+            // @MainActor type, so keep all state mutations on the main actor. Start the restored card
+            // off-screen right (no animation), then spring it in to .zero.
+            Task { @MainActor in
+                await queue.undo()                       // restores the previous item as current
+                var snap = Transaction(); snap.disablesAnimations = true
+                withTransaction(snap) { entryOffset = CGSize(width: rootSize.width, height: 0); drag = .zero }  // start off-screen right
+                withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { entryOffset = .zero }              // slide in
+                undoBump = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { undoBump = false }
+            }
         case .none:
             withAnimation(.spring()) { drag = .zero }
         }
@@ -408,15 +460,21 @@ struct ReviewView: View {
 
     /// Animate the OUTGOING card off-screen, then run `mutate` (the queue change) and reset to a
     /// neutral position for the next card without animating. iOS 17 `withAnimation(_:completion:)`.
-    private func animateExit(to offset: CGSize, scale: CGFloat, then mutate: @escaping () -> Void) {
-        withAnimation(.easeIn(duration: 0.28)) {
+    /// `opacity` lets the card fade slightly as it recedes (skip-to-back, CHANGE 4); it defaults to a
+    /// full-opacity exit for callers that just slide the card off.
+    private func animateExit(to offset: CGSize, scale: CGFloat, opacity: CGFloat = 1,
+                             duration: Double = 0.28, then mutate: @escaping () -> Void) {
+        withAnimation(.easeIn(duration: duration)) {
             exitOffset = offset
             exitScale = scale
+            exitOpacity = opacity
         } completion: {
             mutate()
             exitOffset = .zero
             exitScale = 1
-            drag = .zero   // neutral for the next card (no animation)
+            exitOpacity = 1
+            entryOffset = .zero   // ensure a non-undo exit leaves the next card un-offset (CHANGE 5)
+            drag = .zero          // neutral for the next card (no animation)
         }
     }
 

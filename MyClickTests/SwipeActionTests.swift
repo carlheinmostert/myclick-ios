@@ -36,4 +36,52 @@ final class SwipeActionTests: XCTestCase {
     func test_pixelate_zeroThreshold_isZero() {
         XCTAssertEqual(discardPixelateAmount(dragHeight: 100, threshold: 0), 0, accuracy: 0.0001)
     }
+
+    // MARK: discard drag-down block-size ramp (CHANGE 2)
+    // stop == 2 mirrors the [w/48, w/34, w/24, w/13, w/7] set: the drag ramps across levels 0..2.
+    func test_dragLevel_start_isFinest() {
+        let r = discardDragLevel(progress: 0, stop: 2)
+        XCTAssertEqual(r.lower, 0)
+        XCTAssertEqual(r.blend, 0, accuracy: 0.0001)
+    }
+    func test_dragLevel_end_landsOnStandard() {
+        // At progress 1 it sits exactly on the standard level (index stop): lower == stop-1, blend == 1.
+        let r = discardDragLevel(progress: 1, stop: 2)
+        XCTAssertEqual(r.lower, 1)
+        XCTAssertEqual(r.blend, 1, accuracy: 0.0001)
+    }
+    func test_dragLevel_quarter_isFirstWindowPartial() {
+        // 0.25 * 2 = 0.5 -> lower 0, half-blended toward level 1.
+        let r = discardDragLevel(progress: 0.25, stop: 2)
+        XCTAssertEqual(r.lower, 0)
+        XCTAssertEqual(r.blend, 0.5, accuracy: 0.0001)
+    }
+    func test_dragLevel_midpoint_crossesIntoSecondWindow() {
+        // 0.5 * 2 = 1.0 -> lower 1, blend 0 (exactly on level 1, the mid fine level).
+        let r = discardDragLevel(progress: 0.5, stop: 2)
+        XCTAssertEqual(r.lower, 1)
+        XCTAssertEqual(r.blend, 0, accuracy: 0.0001)
+    }
+    func test_dragLevel_threeQuarters_isSecondWindowPartial() {
+        // 0.75 * 2 = 1.5 -> lower 1, half-blended toward standard (level 2).
+        let r = discardDragLevel(progress: 0.75, stop: 2)
+        XCTAssertEqual(r.lower, 1)
+        XCTAssertEqual(r.blend, 0.5, accuracy: 0.0001)
+    }
+    func test_dragLevel_clampsAboveOne() {
+        let r = discardDragLevel(progress: 3, stop: 2)
+        XCTAssertEqual(r.lower, 1)
+        XCTAssertEqual(r.blend, 1, accuracy: 0.0001)
+    }
+    func test_dragLevel_clampsBelowZero() {
+        let r = discardDragLevel(progress: -2, stop: 2)
+        XCTAssertEqual(r.lower, 0)
+        XCTAssertEqual(r.blend, 0, accuracy: 0.0001)
+    }
+    func test_dragLevel_zeroStop_isFinest() {
+        // Degenerate: no ramp window -> always the finest level.
+        let r = discardDragLevel(progress: 0.7, stop: 0)
+        XCTAssertEqual(r.lower, 0)
+        XCTAssertEqual(r.blend, 0, accuracy: 0.0001)
+    }
 }
