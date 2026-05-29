@@ -1,17 +1,26 @@
 import SwiftUI
+import RecognitionKit
 
 @main
 struct MyClickApp: App {
+    @StateObject private var viewfinder = ViewfinderModel()
+
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            NavigationStack {
+                ViewfinderView(model: viewfinder)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            NavigationLink("People") {
+                                RosterListView(
+                                    store: viewfinder.store,
+                                    pipeline: DefaultRecognitionPipeline(threshold: RecognitionConfig.matchThreshold),
+                                    onChange: { viewfinder.refreshRoster() }
+                                )
+                            }
+                        }
+                    }
+            }
         }
-    }
-}
-
-struct ContentView: View {
-    var body: some View {
-        Text("MyClick")
-            .font(.largeTitle)
     }
 }
