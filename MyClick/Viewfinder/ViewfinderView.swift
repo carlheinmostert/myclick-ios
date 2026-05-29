@@ -45,15 +45,6 @@ struct ViewfinderView: View {
                 .background(.black.opacity(0.4), in: Capsule())
                 .padding(.trailing, 14).padding(.bottom, 52)
         }
-        .overlay(alignment: .topLeading) {
-            if model.processingCount > 0 {
-                HStack(spacing: 6) {
-                    ProgressView().tint(.white)
-                    Text("Preparing \(model.processingCount)").font(.caption).foregroundStyle(.white)
-                }
-                .padding(8).background(.black.opacity(0.4), in: Capsule()).padding(12)
-            }
-        }
         .overlay(alignment: .top) {
             if queue.count > 0 {
                 Button {
@@ -66,7 +57,7 @@ struct ViewfinderView: View {
                     .font(.subheadline.bold())
                     .foregroundStyle(.white)
                     .padding(.horizontal, 14).padding(.vertical, 8)
-                    .background(.blue, in: Capsule())
+                    .background(Color.brandAccent, in: Capsule())
                 }
                 .padding(.top, 8)
             }
