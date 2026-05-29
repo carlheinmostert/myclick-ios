@@ -99,7 +99,7 @@ struct ReviewView: View {
     }
 
     private func trustChip(_ item: ReviewItem) -> some View {
-        Text("\(item.hiddenCount) hidden · \(item.keptYoursCount) of yours kept")
+        Text("\(item.keptYoursCount) members kept · \(item.hiddenCount) blurred")
             .font(.caption.bold()).foregroundStyle(.white)
             .padding(.horizontal, 10).padding(.vertical, 6)
             .background(.black.opacity(0.5), in: Capsule())

@@ -19,7 +19,7 @@ struct ReviewItem: Identifiable {
 
     /// Faces currently obscured.
     var hiddenCount: Int { faces.filter { $0.isHidden }.count }
-    /// Enrolled people kept sharp ("M of yours kept" in the trust chip).
+    /// Enrolled people kept sharp ("M members kept" in the trust chip).
     var keptYoursCount: Int { faces.filter { $0.isMatch && !$0.isHidden }.count }
     /// Rects to blur when rendering the obscured image.
     var blurRects: [CGRect] { faces.filter { $0.isHidden }.map { $0.rect } }
