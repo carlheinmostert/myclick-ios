@@ -1,46 +1,31 @@
+// MyClick/Camera/CaptureProcessor.swift
+import Foundation
 import CoreGraphics
 import RecognitionKit
 
-/// One detected face in a captured photo and whether it matched an enrolled person.
-/// The review screen (a later step) consumes these; for now only the obscured image is used.
-struct CaptureFace {
-    let rect: CGRect
-    let isMatch: Bool
-}
-
-struct CaptureResult {
-    let image: CGImage
-    let faces: [CaptureFace]
-}
-
-/// The rigorous, NON-real-time shutter pipeline: thorough tiled detection -> embed -> match
-/// -> obscure every non-matched face. Heavier than the live FrameProcessor; run off the main
-/// thread. Fail-closed: if detection throws or the obscured image can't be produced, returns nil
-/// (the caller saves nothing).
+/// The rigorous, NON-real-time shutter pipeline: thorough tiled detection -> embed -> match.
+/// Produces a ReviewItem (original + per-face keep/hide decisions); obscuring is deferred to the
+/// review tray's render step. Fail-closed: detection failure returns nil (nothing enters the tray);
+/// a face that can't be embedded is marked hidden.
 struct CaptureProcessor {
     let detector: TiledFaceDetector
     let pipeline: RecognitionPipeline
-    let obscurer: ImageObscuring
 
-    func process(_ image: CGImage, roster: [EnrolledPerson]) -> CaptureResult? {
+    func process(_ image: CGImage, roster: [EnrolledPerson]) -> ReviewItem? {
         let faces: [FaceBox]
         do { faces = try detector.detectFaces(in: image) }
-        catch { return nil }   // detection failed -> fail closed
+        catch { return nil }   // detection failed -> fail closed, nothing to review
 
-        var blurBoxes: [CGRect] = []
-        var decisions: [CaptureFace] = []
+        var reviewFaces: [ReviewFace] = []
         for f in faces {
-            guard let crop = image.cropping(to: f.rect),
-                  let embedding = try? pipeline.embed(face: crop) else {
-                blurBoxes.append(f.rect)                               // fail-closed
-                decisions.append(CaptureFace(rect: f.rect, isMatch: false))
-                continue
+            let matched: Bool
+            if let crop = image.cropping(to: f.rect), let embedding = try? pipeline.embed(face: crop) {
+                matched = pipeline.match(embedding, against: roster).isMatch
+            } else {
+                matched = false   // fail-closed: couldn't decide -> hide
             }
-            let matched = pipeline.match(embedding, against: roster).isMatch
-            if !matched { blurBoxes.append(f.rect) }
-            decisions.append(CaptureFace(rect: f.rect, isMatch: matched))
+            reviewFaces.append(ReviewFace(rect: f.rect, isMatch: matched, isHidden: !matched))
         }
-        guard let out = obscurer.obscure(image, blurring: blurBoxes) else { return nil }
-        return CaptureResult(image: out, faces: decisions)
+        return ReviewItem(id: UUID(), original: image, faces: reviewFaces)
     }
 }

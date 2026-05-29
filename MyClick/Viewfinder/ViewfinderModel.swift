@@ -23,9 +23,8 @@ final class ViewfinderModel: NSObject, ObservableObject {
         let pipeline = DefaultRecognitionPipeline(threshold: threshold)
         let obscurer = FaceObscurer()
         self.processor = FrameProcessor(pipeline: pipeline, obscurer: obscurer)
-        self.capturePipeline = CapturePipeline(service: CaptureService(
-            processor: CaptureProcessor(detector: TiledFaceDetector(), pipeline: pipeline, obscurer: obscurer),
-            saver: PhotoLibrarySaver()))
+        self.capturePipeline = CapturePipeline(
+            processor: CaptureProcessor(detector: TiledFaceDetector(), pipeline: pipeline))
         super.init()
         camera.delegate = self
         refreshRoster()
@@ -61,7 +60,7 @@ final class ViewfinderModel: NSObject, ObservableObject {
             let roster = self.currentRoster()
             await MainActor.run { self.processingCount += 1 }
             do {
-                let ms = try await self.capturePipeline.run(original: original, roster: roster)
+                let (_, ms) = try await self.capturePipeline.run(original: original, roster: roster)
                 await MainActor.run { self.processingCount -= 1; self.lastCaptureMs = ms }
             } catch {
                 await MainActor.run {
@@ -76,7 +75,7 @@ final class ViewfinderModel: NSObject, ObservableObject {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<CGImage, Error>) in
             camera.capturePhoto { image in
                 if let image { cont.resume(returning: image) }
-                else { cont.resume(throwing: CaptureService.ProcessingFailed()) }
+                else { cont.resume(throwing: CapturePipeline.ProcessingFailed()) }
             }
         }
     }

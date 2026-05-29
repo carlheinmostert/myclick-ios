@@ -1,22 +1,24 @@
+// MyClick/Camera/CapturePipeline.swift
 import CoreGraphics
 import RecognitionKit
 import os
 
 /// Serialises rigorous capture processing so the recognition pipeline is never run concurrently
-/// with itself. Rapid-fire bursts queue here and process one at a time (each is ~a few hundred ms).
-/// Also the single place we log per-capture timing.
+/// with itself. Produces a ReviewItem for the tray (no saving here). Logs per-capture timing.
 actor CapturePipeline {
-    private let service: CaptureService
+    struct ProcessingFailed: Error {}
+    private let processor: CaptureProcessor
     private let log = Logger(subsystem: "camera.myclick", category: "capture")
 
-    init(service: CaptureService) { self.service = service }
+    init(processor: CaptureProcessor) { self.processor = processor }
 
-    /// Runs one capture to completion (process + save). Returns the processing duration in ms.
-    func run(original: CGImage, roster: [EnrolledPerson]) async throws -> Int {
+    /// Process one capture into a review item. Returns the item and processing duration in ms.
+    /// Throws ProcessingFailed (fail-closed) if no item could be produced.
+    func run(original: CGImage, roster: [EnrolledPerson]) throws -> (item: ReviewItem, ms: Int) {
         let start = DispatchTime.now()
-        let faceCount = try await service.capture(original: original, roster: roster)
+        guard let item = processor.process(original, roster: roster) else { throw ProcessingFailed() }
         let ms = Int(Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000)
-        log.log("capture processed: \(faceCount) faces in \(ms) ms")
-        return ms
+        log.log("capture processed: \(item.faces.count) faces in \(ms) ms")
+        return (item, ms)
     }
 }
