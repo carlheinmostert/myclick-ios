@@ -41,8 +41,8 @@ struct ReviewView: View {
             }
             header
             if let img = shatterImage {
-                DiscardShatter(image: img) {
-                    // The shatter IS the discard exit: mutate the queue only when the burst finishes.
+                DiscardShatter(image: img, displaySize: cardSize) {
+                    // The shatter IS the discard exit: mutate the queue only when the float finishes.
                     queue.discard()
                     shatterImage = nil
                     drag = .zero
@@ -172,33 +172,38 @@ struct ReviewView: View {
 
     // MARK: directional gesture controls (discoverability + tap targets)
     // Laid out around the card in their swipe directions so the layout teaches the gesture map:
-    //              [ up: Discard, red ]
-    // [ left: Save, green ]  photo  [ right: Undo, blue ]
-    //              [ down: Skip, grey ]
-    // They start prominent and quieten once the user is fluent. Tapping routes through commit(_:)
-    // so taps fire the same exit animation + haptics as a swipe.
+    //              [ up: Discard ]
+    // [ left: Save ]   photo   [ right: Undo ]
+    //              [ down: Skip ]
+    // All one accent colour; direction reads from position + label. They start prominent and
+    // quieten once the user is fluent. Tapping routes through commit(_:) so taps fire the same
+    // exit animation + haptics as a swipe.
     private var controlsOpacity: Double { reviewedCount >= fluentAfter ? 0.25 : 0.7 }
+
+    // All four controls share one accent colour (orange placeholder for the not-yet-chosen
+    // key colour). Direction stays readable from position + label, not hue.
+    private let controlAccent: Color = .orange
 
     private var directionalControls: some View {
         ZStack {
             // up: Discard (clear of the header)
             VStack {
-                directionControl("arrow.up", "Discard", .red, .discard)
+                directionControl("arrow.up", "Discard", controlAccent, .discard)
                     .padding(.top, 96)
                 Spacer()
             }
             // down: Skip (above the Exposé strip area)
             VStack {
                 Spacer()
-                directionControl("arrow.down", "Skip", .gray, .skip)
+                directionControl("arrow.down", "Skip", controlAccent, .skip)
                     .padding(.bottom, 120)
             }
             // left: Save / right: Undo
             HStack {
-                directionControl("arrow.left", "Save", .green, .save)
+                directionControl("arrow.left", "Save", controlAccent, .save)
                     .padding(.leading, 12)
                 Spacer()
-                directionControl("arrow.right", "Undo", .blue, .undo)
+                directionControl("arrow.right", "Undo", controlAccent, .undo)
                     .padding(.trailing, 12)
             }
         }
@@ -243,10 +248,10 @@ struct ReviewView: View {
             }
         case .discard:
             fireCommit(.warning)
-            // The shatter IS the exit. Hand the obscured image to DiscardShatter; its completion
-            // (in the body) mutates the queue. The live card is hidden while the burst plays.
-            // FALLBACK: if the shatter underperforms on device, replace this with an animateExit
-            // upward + red overlay over ~0.25s and a plain queue.discard().
+            // The dematerialise IS the exit. Hand the obscured image to DiscardShatter; its
+            // completion (in the body) mutates the queue. The live card is hidden while it plays.
+            // FALLBACK: if the float underperforms on device, replace this with an animateExit
+            // upward over ~0.25s and a plain queue.discard().
             if let item = queue.current, let img = queue.obscured(item) {
                 shatterImage = img
             } else {
