@@ -4,11 +4,19 @@ import RecognitionKit
 struct EnrolmentView: View {
     @StateObject private var model: EnrolmentModel
     private let onSave: (EnrolledPerson) -> Void
+    private let isNameTaken: (String) -> Bool
     @Environment(\.dismiss) private var dismiss
 
-    init(pipeline: RecognitionPipeline, onSave: @escaping (EnrolledPerson) -> Void) {
+    init(pipeline: RecognitionPipeline,
+         isNameTaken: @escaping (String) -> Bool = { _ in false },
+         onSave: @escaping (EnrolledPerson) -> Void) {
         _model = StateObject(wrappedValue: EnrolmentModel(pipeline: pipeline))
+        self.isNameTaken = isNameTaken
         self.onSave = onSave
+    }
+
+    private var nameTaken: Bool {
+        isNameTaken(model.name.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
     var body: some View {
@@ -52,11 +60,14 @@ struct EnrolmentView: View {
             Text("\(model.captured.count)/\(EnrolmentModel.allPoses.count) captured  -  tap a tick to redo it")
                 .font(.footnote).foregroundStyle(.secondary)
 
+            if nameTaken {
+                Text("Name already in use").font(.caption).foregroundStyle(.red)
+            }
             Button("Next Person") {
                 if let person = model.finishedPerson() { onSave(person); model.reset() }
             }
             .buttonStyle(.borderedProminent)
-            .disabled(!EnrolmentModel.isComplete(capturedCount: model.captured.count))
+            .disabled(!EnrolmentModel.isComplete(capturedCount: model.captured.count) || nameTaken)
 
             Spacer()
         }
@@ -75,7 +86,7 @@ struct EnrolmentView: View {
         }
         .onAppear { model.start() }
         .onDisappear {
-            if let person = model.finishedPerson() { onSave(person) }
+            if let person = model.finishedPerson(), !nameTaken { onSave(person) }
             model.stop()
         }
     }

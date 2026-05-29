@@ -20,7 +20,10 @@ struct RosterListView: View {
                     }
             }
             NavigationLink("Enrol a new person") {
-                EnrolmentView(pipeline: pipeline) { person in
+                EnrolmentView(pipeline: pipeline,
+                              isNameTaken: { name in
+                                  store.all().contains { $0.name.caseInsensitiveCompare(name) == .orderedSame }
+                              }) { person in
                     try? store.add(person)
                     reload()
                 }
