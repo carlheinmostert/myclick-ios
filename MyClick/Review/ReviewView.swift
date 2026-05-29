@@ -8,7 +8,12 @@ struct ReviewView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var drag: CGSize = .zero
+    @State private var commitTick = 0
+    @State private var committedFeedback: SensoryFeedback = .success
     private let threshold: CGFloat = 90   // tune on device
+
+    /// The action the current drag would commit to right now (drives the armed pulse).
+    private var activeCue: SwipeAction { swipeAction(translation: drag, threshold: threshold) }
 
     var body: some View {
         ZStack {
@@ -20,11 +25,18 @@ struct ReviewView: View {
             }
             header
         }
+        // Armed pulse: a soft tap the instant a drag crosses into an actionable zone, so you
+        // know you can let go. Fires on any change into a non-.none cue.
+        .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.6), trigger: activeCue) { _, newValue in
+            newValue != .none
+        }
+        // Commit pulse: a distinct feedback flavour per accepted action.
+        .sensoryFeedback(trigger: commitTick) { _, _ in committedFeedback }
     }
 
-    // MARK: header (counter + exit)
+    // MARK: header (counter + exit + trust chip)
     private var header: some View {
-        VStack {
+        VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Button { dismiss() } label: {
                     Image(systemName: "xmark").font(.title3.bold()).foregroundStyle(.white)
@@ -37,9 +49,10 @@ struct ReviewView: View {
                         .background(.black.opacity(0.4), in: Capsule())
                 }
             }
-            .padding(.horizontal, 16).padding(.top, 8)
+            if let item = queue.current { trustChip(item) }
             Spacer()
         }
+        .padding(.horizontal, 16).padding(.top, 8)
     }
 
     private var emptyState: some View {
@@ -71,7 +84,6 @@ struct ReviewView: View {
                         .frame(width: r.width, height: r.height)
                         .position(x: r.midX, y: r.midY)
                 }
-                trustChip(item).position(x: 90, y: 70)
                 dragCue
             }
             .contentShape(Rectangle())
@@ -125,12 +137,17 @@ struct ReviewView: View {
 
     private func commit(_ action: SwipeAction) {
         switch action {
-        case .save:    Task { await queue.save(); resetDrag() }
-        case .discard: queue.discard(); resetDrag()
-        case .skip:    queue.skip(); resetDrag()
-        case .undo:    Task { await queue.undo(); resetDrag() }
+        case .save:    fireCommit(.success);                 Task { await queue.save(); resetDrag() }
+        case .discard: fireCommit(.warning);                 queue.discard(); resetDrag()
+        case .skip:    fireCommit(.impact(weight: .light));  queue.skip(); resetDrag()
+        case .undo:    fireCommit(.selection);               Task { await queue.undo(); resetDrag() }
         case .none:    withAnimation(.spring()) { drag = .zero }
         }
+    }
+    /// Set the flavour then bump the tick so the commit `.sensoryFeedback` fires once.
+    private func fireCommit(_ feedback: SensoryFeedback) {
+        committedFeedback = feedback
+        commitTick += 1
     }
     private func resetDrag() { withAnimation(.spring(duration: 0.25)) { drag = .zero } }
 
