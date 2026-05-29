@@ -30,12 +30,11 @@ struct ReviewView: View {
     @State private var commitTick = 0
     @State private var committedFeedback: SensoryFeedback = .success
     @State private var shatterImage: CGImage?     // non-nil while the discard animation plays
-    @State private var pixPreview: CGImage?        // pre-rendered chunky-pixelated copy of the current card (CHANGE 3)
+    @State private var pixLevels: [CGImage] = []   // pre-rendered fine->coarse pixelated copies of the current card (CHANGE 2)
     @State private var discardInitialOffset: CGSize = .zero  // the card's drag at the discard commit, handed to the pour (CHANGE 3)
     @State private var exitOffset: CGSize = .zero // the outgoing card flies here, then the queue mutates
     @State private var exitScale: CGFloat = 1
-    @State private var saveFold: CGFloat = 0       // 0 = open card, 1 = folded-flat sliver (drives the save "fold + file")
-    @State private var saveSquash: CGFloat = 0     // brief vertical squash so the fold reads as a collapse, not a slide
+    @State private var saveProgress: CGFloat = 0   // 0 = open card, 1 = folded into the folder (drives the save "fold + file" on BOTH axes)
     @State private var folderBump = false          // folder target gives a small acknowledging bump on landing
     @State private var trashBump = false           // trash target bumps as the discard pour lands
     @State private var cardSize: CGSize = UIScreen.main.bounds.size  // captured from the card's GeometryReader
@@ -92,7 +91,7 @@ struct ReviewView: View {
             header
             if let img = shatterImage {
                 DiscardShatter(image: img, displaySize: cardSize, trashCenter: trashCenter,
-                               initialOffset: discardInitialOffset) {
+                               initialOffset: discardInitialOffset, pixLevels: pixLevels) {
                     // The shatter IS the discard exit: mutate the queue only when the pour lands.
                     queue.discard()
                     shatterImage = nil
@@ -176,13 +175,14 @@ struct ReviewView: View {
                         .resizable().scaledToFit()
                         .frame(width: display.width, height: display.height)
                 }
-                // Discard pre-pixelation (CHANGE 3): the pre-rendered chunky copy cross-fades in
-                // OVER the sharp image as the card is dragged DOWN, so the photo visibly pixelates
-                // while you pull toward the trash. Opacity is driven by drag-down distance; it is
-                // fully blocky a bit past the discard threshold. On release with .discard, the
-                // pour starts from this same image at this same offset, so the hand-off is
-                // seamless. Only shows when dragging down (drag.height > 0).
-                if let pix = pixPreview, drag.height > 0 {
+                // Discard pre-pixelation (CHANGE 2): the FINEST pre-rendered copy (level 0)
+                // cross-fades in OVER the sharp image as the card is dragged DOWN, so the photo
+                // visibly pixelates while you pull toward the trash. Opacity is driven by drag-down
+                // distance; it is fully blocky a bit past the discard threshold. On release with
+                // .discard, the pour starts from this SAME finest level at this same offset (then
+                // coarsens toward the bin), so the hand-off is seamless. The drag feel is unchanged.
+                // Only shows when dragging down (drag.height > 0).
+                if let pix = pixLevels.first, drag.height > 0 {
                     Image(decorative: pix, scale: 1, orientation: .up)
                         .resizable().scaledToFit()
                         .frame(width: display.width, height: display.height)
@@ -200,14 +200,13 @@ struct ReviewView: View {
                 }
             }
             .contentShape(Rectangle())
-            // Save fold (CHANGE 1): a colourless collapse. The card folds DOWN — a brief vertical
-            // squash (saveSquash compresses height) layered with an overall shrink toward zero
-            // (saveFold), with NO 3D rotation and NO colour. Its centre is carried to the real
+            // Save fold (CHANGE 1): a colourless BOTH-AXIS collapse. The card folds inward equally
+            // on its vertical AND horizontal axes (uniform scale) down to ~1/3 — a folded card, not
+            // a speck and not a height-only squash. NO 3D rotation, NO swivel (the .rotationEffect
+            // below reads 0 once drag is cleared), NO colour. Its centre is carried to the real
             // folder glyph by exitOffset (computed from folderCenter), so the photo tucks INTO the
-            // folder as it scales away. No effect at saveFold == 0 (every other action / rest).
-            .scaleEffect(x: 1 - saveFold * 0.95,
-                         y: (1 - saveFold * 0.95) * (1 - saveSquash * 0.88),
-                         anchor: .center)
+            // folder as it folds. No effect at saveProgress == 0 (every other action / rest).
+            .scaleEffect(1 - saveProgress * 0.68, anchor: .center)   // both axes -> ~0.32
             .offset(x: drag.width + exitOffset.width, y: drag.height + exitOffset.height)
             .scaleEffect(exitScale)
             .rotationEffect(.degrees(Double(drag.width / 20)))
@@ -225,14 +224,18 @@ struct ReviewView: View {
         }
     }
 
-    /// Pre-render the chunky-pixelated copy of the current obscured card ONCE per item, using the
-    /// SAME pixelation routine/scale as the discard pour (DiscardShatter.pixelated, ~24 blocks
-    /// across). The drag-down preview overlays this; on release the pour reuses the identical
-    /// pixels, which is what makes the live-card -> pour hand-off invisible (CHANGE 3).
+    /// Pre-render an ordered fine->coarse set of pixelated copies of the current obscured card ONCE
+    /// per item, OFF the hot path (not at release), using DiscardShatter.pixelated. Three levels at
+    /// increasing block scales: width/24 (finest, matches the drag-down preview), width/13, width/7
+    /// (coarsest, the in-bin look). The drag-down preview overlays level 0; on release the pour
+    /// starts at level 0 (seamless, no density pop) and cross-fades through to level 2 as it nears
+    /// the trash, so blockiness visibly increases into the bin. No Core Image work at release
+    /// (CHANGE 2).
     private func renderPixPreview(for item: ReviewItem) {
-        guard let obscured = queue.obscured(item) else { pixPreview = nil; return }
-        let blockScale = CGFloat(obscured.width) / 24
-        pixPreview = DiscardShatter.pixelated(obscured, scale: blockScale)
+        guard let obscured = queue.obscured(item) else { pixLevels = []; return }
+        let w = CGFloat(obscured.width)
+        let scales: [CGFloat] = [w / 24, w / 13, w / 7]   // fine -> coarse
+        pixLevels = scales.compactMap { DiscardShatter.pixelated(obscured, scale: $0) }
     }
 
     private func trustChip(_ item: ReviewItem) -> some View {
@@ -351,31 +354,26 @@ struct ReviewView: View {
     private func commit(_ action: SwipeAction) {
         switch action {
         case .save:
-            fireCommit(.success)
-            // Fold + file (CHANGE 2): two distinct beats so the save reads as a real fold, not a
-            // tilting shrink. The leftover drag lean is cleared in beat 1 so the residual tilt
-            // animates out to zero (the .rotationEffect resolves to 0 as drag -> .zero), and the
-            // card collapses vertically into a thin strip in place. Beat 2 then files the folded
-            // strip INTO the real folder glyph (resolved via FolderCenterKey). The queue mutates
-            // only in the final completion (deferred-mutation). No 3D rotation, no colour.
-            // Beat 1 (~0.18s): fold flat in place. Clear any residual drag so the leftover lean
-            // animates out to zero (no tilt) and the card collapses vertically into a thin strip.
-            withAnimation(.easeOut(duration: 0.18)) {
-                saveSquash = 1
-                drag = .zero
+            fireCommit(.impact(flexibility: .rigid))   // crisp single tap, not the slow .success pattern
+            // Fold + file (CHANGE 1): ONE continuous motion, no swivel, no positional jump. Hand the
+            // current visual position from `drag` to `exitOffset` WITHOUT animation, and zero `drag`.
+            // The card does not move (exitOffset takes over the exact offset) and the swipe tilt snaps
+            // to 0 instantly (rotation source is now 0) -> no swivel, no jump. Then a single spring
+            // folds the card inward on BOTH axes to ~1/3 while filing into the folder. The queue
+            // mutates only in the completion (deferred-mutation). No 3D rotation, no colour.
+            var snap = Transaction(); snap.disablesAnimations = true
+            withTransaction(snap) { exitOffset = drag; drag = .zero }
+            let target = folderTravel()
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
+                saveProgress = 1
+                exitOffset = target
             } completion: {
-                // Beat 2 (~0.25s): file the folded strip INTO the real folder glyph, shrinking to nothing.
-                let target = folderTravel()
-                withAnimation(.easeIn(duration: 0.25)) {
-                    saveFold = 1
-                    exitOffset = target
-                } completion: {
-                    Task { await queue.save() }
-                    reviewedCount += 1
-                    saveFold = 0; saveSquash = 0; exitOffset = .zero; exitScale = 1; drag = .zero
-                    folderBump = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { folderBump = false }
-                }
+                Task { await queue.save() }
+                reviewedCount += 1
+                var reset = Transaction(); reset.disablesAnimations = true
+                withTransaction(reset) { saveProgress = 0; exitOffset = .zero; drag = .zero }
+                folderBump = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { folderBump = false }
             }
         case .discard:
             fireCommit(.warning)

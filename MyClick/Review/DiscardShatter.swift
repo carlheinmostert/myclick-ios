@@ -3,50 +3,55 @@ import SwiftUI
 import CoreImage
 import CoreImage.CIFilterBuiltins
 
-/// The discard exit continues SEAMLESSLY from the live card the user just released (CHANGE 3).
+/// The discard exit continues SEAMLESSLY from the live card the user just released (CHANGE 2).
 ///
 /// The live review card already pixelates progressively as it is dragged down (the drag-preview
-/// overlay in ReviewView), so by the time the user releases past the discard threshold the card
-/// is fully blocky and sitting at some drag offset. DiscardShatter therefore starts ALREADY
-/// pixelated (pixelateProgress = 1, no cross-fade / no beat 1) and starts its group at exactly
-/// that release offset (`initialOffset`), so the swap from live card to shatter is invisible.
+/// overlay in ReviewView, using the FINEST pre-rendered level), so by the time the user releases
+/// past the discard threshold the card is sitting at some drag offset showing that finest level.
+/// DiscardShatter is handed the SAME pre-rendered fine->coarse `pixLevels` set, so it starts at the
+/// identical finest pixels at the identical offset (`initialOffset`) -> the swap from live card to
+/// shatter is invisible and there is NO density pop at the start.
 ///
-/// It then plays a single beat (~0.28 s): the blocky mosaic pours from `initialOffset` down to the
-/// trash glyph's real on-screen centre (`trashCenter`), shrinking and fading as it lands. Per-tile
-/// drift is biased downward so the mosaic reads as falling/pouring into the bin. Because the
-/// drag-preview and the pour use the SAME pixels (DiscardShatter.pixelated), the hand-off has no
-/// visible reset to full-size centre and no pixelation restart.
+/// It then plays a single beat (~0.28 s): the mosaic pours from `initialOffset` down to the trash
+/// glyph's real on-screen centre (`trashCenter`), shrinking and fading as it lands, while
+/// cross-fading from the finest level through to the COARSEST level so the image visibly gets
+/// chunkier the closer it gets to the bin (progressive coarsening). Because the drag-preview and the
+/// pour start from the SAME pixels (DiscardShatter.pixelated), the hand-off has no visible reset to
+/// full-size centre and no pixelation restart.
 ///
-/// The pre-pixelated image is rendered once on appear (single shared CIContext); no per-frame
-/// Core Image work occurs during the pour.
+/// CRITICAL (CHANGE 2): all pixelation levels are pre-rendered ONCE per item in ReviewView, off the
+/// hot path, and passed in via `pixLevels`. NO Core Image work happens here on appear or per-frame,
+/// which kills the "awkward pause right after the vibration fires" that the old per-appear
+/// Self.pixelated() render caused.
+///
+/// SIMPLIFICATION (CHANGE 2): the previous per-tile mosaic-drift funnel has been dropped in favour
+/// of a whole-group downward pour plus a multi-level cross-fade. Combining per-tile drift with the
+/// 3-level cross-fade was fiddly and the cross-fade carries the "gets chunkier into the bin" read on
+/// its own; the dominant motion (group sliding/shrinking down into the trash) is preserved.
 struct DiscardShatter: View {
     let image: CGImage
     /// The size the photo occupied in the review card. The animation renders at this size so it
     /// pours away from exactly where the photo was.
     let displaySize: CGSize
     /// The trash glyph's on-screen centre in full-screen (ignoresSafeArea) coordinates. The pour
-    /// ends here so the blocks land exactly on the trash at the bottom edge (CHANGE 2 / CHANGE 3).
+    /// ends here so the blocks land exactly on the trash at the bottom edge (CHANGE 2).
     let trashCenter: CGPoint
     /// The card's drag translation at the moment of the discard commit. The group starts here so
-    /// the swap from the live (dragged, pixelated) card to the shatter is seamless (CHANGE 3).
+    /// the swap from the live (dragged, pixelated) card to the shatter is seamless (CHANGE 2).
     let initialOffset: CGSize
+    /// Ordered FINE -> COARSE pre-rendered pixelations of `image`, rendered once in ReviewView off
+    /// the hot path. Level 0 matches the drag-down preview (seamless start); the pour cross-fades
+    /// through to the last (coarsest) level as it nears the bin. No Core Image work happens here.
+    let pixLevels: [CGImage]
     let onComplete: () -> Void
 
-    // Already pixelated on appear (no beat 1): the live card handed over a fully blocky frame.
-    @State private var pixelateProgress: CGFloat = 1
-    // The pour: from the release offset down to the trash, shrinking + fading.
+    // The pour: from the release offset down to the trash, shrinking + fading, coarsening.
     @State private var dissolveProgress: CGFloat = 0
-    @State private var pix: CGImage?
-
-    private let tiles = 10   // grid resolution of the tile drift in the pour; tune on device
-
-    /// One shared context for the whole app — building a fresh CIContext per call is expensive.
-    private static let ctx = CIContext()
 
     var body: some View {
         GeometryReader { geo in
             // The pour vector: from the card's resting centre PLUS the release offset (where the
-            // user let go) to the trash glyph's real on-screen centre (CHANGE 3). The group rests
+            // user let go) to the trash glyph's real on-screen centre (CHANGE 2). The group rests
             // centred (maxWidth/maxHeight: .infinity), so the resting centre is geo.size/2; the
             // start point is that centre + initialOffset. Falls back to a downward constant if the
             // trash centre hasn't resolved yet.
@@ -61,20 +66,18 @@ struct DiscardShatter: View {
             let pourDX = (endPoint.x - startPoint.x)
             let pourDY = (endPoint.y - startPoint.y)
             ZStack {
-                // Sharp original — invisible from the first frame (pixelateProgress starts at 1),
-                // kept only so the layer structure matches the live card it replaces.
-                Image(decorative: image, scale: 1, orientation: .up)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: displaySize.width, height: displaySize.height)
-                    .opacity(1 - pixelateProgress)
-
-                // The chunky-pixelated version, tiled for drift — opaque throughout the pour.
-                if let pix {
-                    ForEach(0..<(tiles * tiles), id: \.self) { idx in
-                        tile(idx, image: pix)
-                    }
-                    .opacity(pixelateProgress)
+                // Progressive coarsening (CHANGE 2): stack the pre-rendered levels finest -> coarsest
+                // and cross-fade UP through them as the pour advances. At dissolveProgress 0 only the
+                // finest level (level 0) is visible (matching the released drag preview exactly -> no
+                // density pop); as it nears the bin the coarser levels fade in over it, so the image
+                // gets chunkier the closer it gets to the trash. Each higher level renders OPAQUE on
+                // top once its window opens, so the coarsest level wins as it lands.
+                ForEach(Array(pixLevels.enumerated()), id: \.offset) { idx, level in
+                    Image(decorative: level, scale: 1, orientation: .up)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: displaySize.width, height: displaySize.height)
+                        .opacity(levelOpacity(idx, count: pixLevels.count))
                 }
             }
             .frame(width: displaySize.width, height: displaySize.height)
@@ -87,14 +90,10 @@ struct DiscardShatter: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)   // centre the card-sized group
         }
         .onAppear {
-            // Compute block size relative to image width: ~24 blocks across, so the mosaic
-            // reads clearly at any resolution (avoids the "sub-pixel tiles" failure mode). This is
-            // the SAME scale the drag-preview used, so the pixels match exactly (CHANGE 3).
-            let blockScale = CGFloat(image.width) / 24
-            pix = Self.pixelated(image, scale: blockScale)
-
-            // No beat 1: the live card already handed over a fully pixelated frame at this offset.
-            // Pour straight away (~0.28 s) from the release offset down into the trash.
+            // No render here (CHANGE 2): all pixelation levels were pre-rendered in ReviewView off
+            // the hot path and handed over via `pixLevels`. Pour straight away (~0.28 s) from the
+            // release offset down into the trash, coarsening as it goes. Starting the animation in
+            // the same frame the view appears (no Core Image crunch first) is what removes the pause.
             withAnimation(.easeIn(duration: 0.28)) { dissolveProgress = 1 }
 
             // Notify caller once the pour lands.
@@ -103,34 +102,23 @@ struct DiscardShatter: View {
         .allowsHitTesting(false)
     }
 
-    private func tile(_ idx: Int, image: CGImage) -> some View {
-        let col = idx % tiles, row = idx / tiles
-        let size = displaySize
-        let tw = size.width / CGFloat(tiles), th = size.height / CGFloat(tiles)
-        // Per-tile drift during beat 2 makes the mosaic read as pouring into the bin: each tile
-        // narrows horizontally toward centre and is biased DOWNWARD, so the blocks funnel into the
-        // trash rather than dissolving in place. Kept modest so the dominant motion is still the
-        // whole group sliding down and shrinking.
-        let dx = -(CGFloat(col) - CGFloat(tiles - 1) / 2) / CGFloat(tiles) * dissolveProgress * 22
-        let dy = (CGFloat(row) - CGFloat(tiles - 1) / 2) / CGFloat(tiles) * dissolveProgress * 14
-              + dissolveProgress * 22
-        // Render the pre-pixelated image at card size (matching how the card shows it),
-        // masked to this tile's cell.
-        return Image(decorative: image, scale: 1, orientation: .up)
-            .resizable()
-            .scaledToFit()
-            .frame(width: size.width, height: size.height)
-            .mask(
-                Rectangle()
-                    .frame(width: tw, height: th)
-                    .position(x: tw * (CGFloat(col) + 0.5), y: th * (CGFloat(row) + 0.5))
-            )
-            .offset(x: dx, y: dy)
+    /// Opacity for pixelation level `idx` (0 = finest) as the pour advances. Level 0 is fully opaque
+    /// at the start (seamless hand-off from the drag preview) and the coarser levels fade in over it
+    /// across staggered windows so the visible blockiness ramps up toward the bin. The last
+    /// (coarsest) level reaches full opacity as it lands.
+    private func levelOpacity(_ idx: Int, count: Int) -> CGFloat {
+        guard count > 1 else { return 1 }                       // single level: always visible
+        if idx == 0 { return 1 }                                // finest: base layer, never hidden
+        // Higher levels open one after another. Level i fades in over [start_i, start_i + window].
+        let start = CGFloat(idx) / CGFloat(count)               // staggered onset toward the bin
+        let window = 1 / CGFloat(count)
+        return min(1, max(0, (dissolveProgress - start) / window))
     }
 
     /// Chunky-pixelate `image` at `scale` block size, using the shared CIContext. Exposed (not
-    /// private) so the drag-preview in ReviewView (CHANGE 3) and the pour here use the SAME pixels,
-    /// which is what makes the live-card -> pour hand-off invisible.
+    /// private) so ReviewView pre-renders the fine->coarse levels with the SAME routine the drag
+    /// preview and the pour consume, which is what makes the live-card -> pour hand-off invisible
+    /// and keeps all Core Image work off the hot path (CHANGE 2).
     static func pixelated(_ image: CGImage, scale: CGFloat) -> CGImage? {
         let ci = CIImage(cgImage: image)
         let f = CIFilter.pixellate()
@@ -140,4 +128,7 @@ struct DiscardShatter: View {
         guard let out = f.outputImage else { return nil }
         return ctx.createCGImage(out, from: ci.extent)
     }
+
+    /// One shared context for the whole app — building a fresh CIContext per call is expensive.
+    private static let ctx = CIContext()
 }
