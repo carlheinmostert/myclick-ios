@@ -39,4 +39,10 @@ final class FaceDetectorTests: XCTestCase {
             XCTAssertTrue(bounds.contains(b.rect), "\(b.rect) escapes \(bounds)")
         }
     }
+
+    func test_detectedFaceCarriesPose() throws {
+        let box = try XCTUnwrap(FaceDetector().detectFaces(in: try loadFixture("personA_1")).first)
+        XCTAssertNotNil(box.yaw)
+        XCTAssertNotNil(box.pitch)
+    }
 }
