@@ -57,10 +57,6 @@ struct ReviewView: View {
                 }
             }
             if let item = queue.current { trustChip(item) }
-            Picker("", selection: $settings.cardAdvanceStyle) {
-                ForEach(CardAdvanceStyle.allCases) { Text($0.label).tag($0) }
-            }
-            .pickerStyle(.segmented).frame(width: 160)
             if settings.cardAdvanceStyle == .expose, queue.count > 1 {
                 UpcomingStrip(
                     upcoming: Array(queue.items.dropFirst()),

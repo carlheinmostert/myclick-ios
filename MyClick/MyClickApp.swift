@@ -20,6 +20,13 @@ struct MyClickApp: App {
                                 )
                             }
                         }
+                        ToolbarItem(placement: .topBarTrailing) {
+                            NavigationLink {
+                                SettingsView(settings: settings)
+                            } label: {
+                                Image(systemName: "gearshape")
+                            }
+                        }
                     }
             }
         }
