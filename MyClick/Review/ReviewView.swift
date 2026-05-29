@@ -10,6 +10,8 @@ struct ReviewView: View {
     @State private var drag: CGSize = .zero
     @State private var commitTick = 0
     @State private var committedFeedback: SensoryFeedback = .success
+    @State private var shatterImage: CGImage?     // non-nil while the discard animation plays
+    @State private var savePulse = false          // brief green pulse on save
     private let threshold: CGFloat = 90   // tune on device
 
     /// The action the current drag would commit to right now (drives the armed pulse).
@@ -31,6 +33,15 @@ struct ReviewView: View {
                 emptyState
             }
             header
+            if let img = shatterImage {
+                DiscardShatter(image: img) { shatterImage = nil }
+                    .ignoresSafeArea()
+            }
+            if savePulse {
+                Color.green.opacity(0.25).ignoresSafeArea()
+                    .overlay(Image(systemName: "checkmark.circle.fill").font(.system(size: 80)).foregroundStyle(.green))
+                    .transition(.opacity)
+            }
         }
         // Armed pulse: a soft tap the instant a drag crosses into an actionable zone, so you
         // know you can let go. Fires on any change into a non-.none cue.
@@ -39,6 +50,16 @@ struct ReviewView: View {
         }
         // Commit pulse: a distinct feedback flavour per accepted action.
         .sensoryFeedback(trigger: commitTick) { _, _ in committedFeedback }
+        .overlay(alignment: .bottom) {
+            if settings.cardAdvanceStyle == .expose, queue.count > 1 {
+                UpcomingStrip(
+                    upcoming: Array(queue.items.dropFirst()),
+                    render: { item in queue.obscured(item).map { Image(decorative: $0, scale: 1, orientation: .up) } }
+                )
+                .padding(.horizontal, 16)
+                .padding(.bottom, 24)
+            }
+        }
     }
 
     // MARK: header (counter + exit + trust chip)
@@ -57,12 +78,6 @@ struct ReviewView: View {
                 }
             }
             if let item = queue.current { trustChip(item) }
-            if settings.cardAdvanceStyle == .expose, queue.count > 1 {
-                UpcomingStrip(
-                    upcoming: Array(queue.items.dropFirst()),
-                    render: { item in queue.obscured(item).map { Image(decorative: $0, scale: 1, orientation: .up) } }
-                )
-            }
             Spacer()
         }
         .padding(.horizontal, 16).padding(.top, 8)
@@ -150,8 +165,23 @@ struct ReviewView: View {
 
     private func commit(_ action: SwipeAction) {
         switch action {
-        case .save:    fireCommit(.success);                 Task { await queue.save(); resetDrag() }
-        case .discard: fireCommit(.warning);                 queue.discard(); resetDrag()
+        case .save:
+            fireCommit(.success)
+            Task {
+                withAnimation(.easeOut(duration: 0.25)) { savePulse = true }
+                await queue.save()
+                withAnimation { savePulse = false }
+                resetDrag()
+            }
+        case .discard:
+            fireCommit(.warning)
+            // FALLBACK: if the shatter underperforms on device, replace these two lines with a
+            // restrained card .scaleEffect(to: 0) + red overlay over 0.25s.
+            if let item = queue.current, let img = queue.obscured(item) {
+                shatterImage = img
+                queue.discard()   // remove from the model immediately; the overlay plays over the gap
+            }
+            resetDrag()
         case .skip:    fireCommit(.impact(weight: .light));  queue.skip(); resetDrag()
         case .undo:    fireCommit(.selection);               Task { await queue.undo(); resetDrag() }
         case .none:    withAnimation(.spring()) { drag = .zero }
