@@ -35,12 +35,12 @@ final class EmbedderTests: XCTestCase {
     }
 
     func test_samePerson_scoresHigherThanDifferentPerson() throws {
-        // Person B has two photos (B_1, B_2); person A has one (A_1).
-        let b1 = try embedFace("personB_1")
-        let b2 = try embedFace("personB_2")
+        // Two photos of person A; person B is a different individual.
         let a1 = try embedFace("personA_1")
-        let same = b1.cosineSimilarity(to: b2)
-        let diff = b1.cosineSimilarity(to: a1)
+        let a2 = try embedFace("personA_2")
+        let b1 = try embedFace("personB_1")
+        let same = a1.cosineSimilarity(to: a2)
+        let diff = a1.cosineSimilarity(to: b1)
         XCTAssertGreaterThan(same, diff)
     }
 
