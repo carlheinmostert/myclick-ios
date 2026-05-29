@@ -9,11 +9,12 @@ final class ViewfinderModel: NSObject, ObservableObject {
     @Published var displayImage: CGImage?
     @Published var lastError: String?
     @Published var processingCount: Int = 0
+    @Published var lastCaptureMs: Int?
 
     let store: RosterStore
     let camera = CameraSession()
     private let processor: FrameProcessor
-    private let captureService: CaptureService
+    private let capturePipeline: CapturePipeline
     private let rosterLock = NSLock()
     private var rosterSnapshot: [EnrolledPerson] = []
 
@@ -22,9 +23,9 @@ final class ViewfinderModel: NSObject, ObservableObject {
         let pipeline = DefaultRecognitionPipeline(threshold: threshold)
         let obscurer = FaceObscurer()
         self.processor = FrameProcessor(pipeline: pipeline, obscurer: obscurer)
-        self.captureService = CaptureService(
+        self.capturePipeline = CapturePipeline(service: CaptureService(
             processor: CaptureProcessor(detector: TiledFaceDetector(), pipeline: pipeline, obscurer: obscurer),
-            saver: PhotoLibrarySaver())
+            saver: PhotoLibrarySaver()))
         super.init()
         camera.delegate = self
         refreshRoster()
@@ -46,8 +47,8 @@ final class ViewfinderModel: NSObject, ObservableObject {
         rosterLock.lock(); defer { rosterLock.unlock() }; return rosterSnapshot
     }
 
-    /// Capture, then process + save on a background task so the camera stays responsive.
-    /// Multiple captures can be in flight; processingCount drives a "preparing" indicator.
+    /// Capture, then process + save through the serial pipeline so recognition is never run
+    /// concurrently. processingCount drives the "preparing" indicator; lastCaptureMs records timing.
     func shutter() {
         Task { [weak self] in
             guard let self else { return }
@@ -60,8 +61,8 @@ final class ViewfinderModel: NSObject, ObservableObject {
             let roster = self.currentRoster()
             await MainActor.run { self.processingCount += 1 }
             do {
-                try await self.captureService.capture(original: original, roster: roster)
-                await MainActor.run { self.processingCount -= 1 }
+                let ms = try await self.capturePipeline.run(original: original, roster: roster)
+                await MainActor.run { self.processingCount -= 1; self.lastCaptureMs = ms }
             } catch {
                 await MainActor.run {
                     self.processingCount -= 1

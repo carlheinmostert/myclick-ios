@@ -16,7 +16,7 @@ final class CameraSession: NSObject {
     private let photoOutput = AVCapturePhotoOutput()
     private let queue = DispatchQueue(label: "camera.myclick.session")
     private let ciContext = CIContext()
-    private var photoCompletion: ((CGImage?) -> Void)?
+    private var photoCompletions: [Int64: (CGImage?) -> Void] = [:]
 
     private(set) var position: AVCaptureDevice.Position
     private var videoInput: AVCaptureDeviceInput?
@@ -63,10 +63,13 @@ final class CameraSession: NSObject {
     func stop()  { queue.async { if self.session.isRunning { self.session.stopRunning() } } }
 
     /// Full-resolution capture; hands the in-memory frame to the completion. Never writes to disk.
+    /// Each capture gets a fresh settings object; its uniqueID keys its completion so rapid-fire
+    /// bursts never overwrite or drop each other.
     func capturePhoto(_ completion: @escaping (CGImage?) -> Void) {
         queue.async {
-            self.photoCompletion = completion
-            self.photoOutput.capturePhoto(with: AVCapturePhotoSettings(), delegate: self)
+            let settings = AVCapturePhotoSettings()
+            self.photoCompletions[settings.uniqueID] = completion
+            self.photoOutput.capturePhoto(with: settings, delegate: self)
         }
     }
 
@@ -97,10 +100,9 @@ extension CameraSession: AVCaptureVideoDataOutputSampleBufferDelegate {
 extension CameraSession: AVCapturePhotoCaptureDelegate {
     func photoOutput(_ o: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto,
                      error: Error?) {
-        let image = cgImage(from: photo, error: error)
         queue.async {
-            let completion = self.photoCompletion
-            self.photoCompletion = nil
+            let image = self.cgImage(from: photo, error: error)
+            let completion = self.photoCompletions.removeValue(forKey: photo.resolvedSettings.uniqueID)
             completion?(image)
         }
     }

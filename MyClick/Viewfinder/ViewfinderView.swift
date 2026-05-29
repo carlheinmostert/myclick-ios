@@ -35,7 +35,7 @@ struct ViewfinderView: View {
             }
         }
         .overlay(alignment: .bottomTrailing) {
-            Text(BuildInfo.label)
+            Text(BuildInfo.label + (model.lastCaptureMs.map { "  \($0)ms" } ?? ""))
                 .font(.caption2.monospacedDigit())
                 .foregroundStyle(.white.opacity(0.85))
                 .padding(.horizontal, 6).padding(.vertical, 3)

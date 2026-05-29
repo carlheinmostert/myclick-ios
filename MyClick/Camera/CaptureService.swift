@@ -31,10 +31,12 @@ struct CaptureService {
     let processor: CaptureProcessor
     let saver: PhotoSaving
 
-    func capture(original: CGImage, roster: [EnrolledPerson]) async throws {
+    @discardableResult
+    func capture(original: CGImage, roster: [EnrolledPerson]) async throws -> Int {
         guard let result = processor.process(original, roster: roster) else {
             throw ProcessingFailed()
         }
         try await saver.save(result.image)
+        return result.faces.count
     }
 }
