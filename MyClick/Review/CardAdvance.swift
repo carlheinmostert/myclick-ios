@@ -31,8 +31,10 @@ struct CardStackBackground: View {
     }
 }
 
-/// Exposé: a horizontal filmstrip of upcoming thumbnails. Mounted as a header row (above the card)
-/// so it is always on top of the photo and sits below the style toggle instead of fighting it.
+/// Exposé: one continuous horizontal filmstrip of upcoming thumbnails spanning the full width of
+/// the bottom band (CHANGE 4). It is rendered BEHIND the trash island in ReviewView, so the strip
+/// scrolls behind the solid island pill and is cleanly occluded by it (Dynamic-Island style). Edge
+/// insets let the first/last thumbnails scroll right up to the screen edges.
 struct UpcomingStrip: View {
     let upcoming: [ReviewItem]
     let render: (ReviewItem) -> Image?
@@ -40,13 +42,15 @@ struct UpcomingStrip: View {
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                ForEach(upcoming.prefix(8)) { item in
+                ForEach(upcoming.prefix(16)) { item in
                     render(item)?.resizable().scaledToFill()
                         .frame(width: 56, height: 56).clipShape(RoundedRectangle(cornerRadius: 8))
                         .opacity(0.7)
                 }
             }
+            .padding(.horizontal, 16)
         }
+        .frame(maxWidth: .infinity)
         .frame(height: 64)
     }
 }

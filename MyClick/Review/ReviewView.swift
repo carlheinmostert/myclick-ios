@@ -30,6 +30,8 @@ struct ReviewView: View {
     @State private var commitTick = 0
     @State private var committedFeedback: SensoryFeedback = .success
     @State private var shatterImage: CGImage?     // non-nil while the discard animation plays
+    @State private var pixPreview: CGImage?        // pre-rendered chunky-pixelated copy of the current card (CHANGE 3)
+    @State private var discardInitialOffset: CGSize = .zero  // the card's drag at the discard commit, handed to the pour (CHANGE 3)
     @State private var exitOffset: CGSize = .zero // the outgoing card flies here, then the queue mutates
     @State private var exitScale: CGFloat = 1
     @State private var saveFold: CGFloat = 0       // 0 = open card, 1 = folded-flat sliver (drives the save "fold + file")
@@ -51,6 +53,11 @@ struct ReviewView: View {
     /// The action the current drag would commit to right now (drives the armed pulse).
     private var activeCue: SwipeAction { swipeAction(translation: drag, threshold: threshold) }
 
+    /// How far the discard well is "armed" by a downward drag, 0...1 (CHANGE 4). Reuses the
+    /// discard-pixelation mapping so the well opens in lock-step with the card pixelating. Drives
+    /// the Exposé trash island's widening so the well visibly opens as you pull a card down.
+    private var discardArming: CGFloat { discardPixelateAmount(dragHeight: drag.height, threshold: threshold) }
+
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
@@ -64,17 +71,33 @@ struct ReviewView: View {
             if let item = queue.current {
                 // Hide the live card while the shatter plays, so we don't see it sitting under the burst.
                 if shatterImage == nil { card(for: item) }
+                // Exposé carousel (CHANGE 4): one continuous full-width strip across the bottom band,
+                // rendered BEFORE directionalControls so it scrolls BEHIND the solid trash island.
+                // Thumbnails pass behind the island pill and are cleanly occluded (Dynamic-Island
+                // style). Deck mode adds nothing here.
+                if settings.cardAdvanceStyle == .expose, queue.count > 1 {
+                    VStack {
+                        Spacer()
+                        UpcomingStrip(
+                            upcoming: Array(queue.items.dropFirst()),
+                            render: { item in queue.obscured(item).map { Image(decorative: $0, scale: 1, orientation: .up) } }
+                        )
+                        .padding(.bottom, 24)
+                    }
+                }
                 directionalControls
             } else {
                 emptyState
             }
             header
             if let img = shatterImage {
-                DiscardShatter(image: img, displaySize: cardSize, trashCenterY: trashCenter.y) {
+                DiscardShatter(image: img, displaySize: cardSize, trashCenter: trashCenter,
+                               initialOffset: discardInitialOffset) {
                     // The shatter IS the discard exit: mutate the queue only when the pour lands.
                     queue.discard()
                     shatterImage = nil
                     drag = .zero
+                    discardInitialOffset = .zero
                     reviewedCount += 1
                     // Trash target bumps as the blocks land in it.
                     trashBump = true
@@ -111,16 +134,6 @@ struct ReviewView: View {
         }
         // Commit pulse: a distinct feedback flavour per accepted action.
         .sensoryFeedback(trigger: commitTick) { _, _ in committedFeedback }
-        .overlay(alignment: .bottom) {
-            if settings.cardAdvanceStyle == .expose, queue.count > 1 {
-                UpcomingStrip(
-                    upcoming: Array(queue.items.dropFirst()),
-                    render: { item in queue.obscured(item).map { Image(decorative: $0, scale: 1, orientation: .up) } }
-                )
-                .padding(.horizontal, 16)
-                .padding(.bottom, 24)
-            }
-        }
     }
 
     // MARK: header (counter + exit + trust chip)
@@ -163,6 +176,18 @@ struct ReviewView: View {
                         .resizable().scaledToFit()
                         .frame(width: display.width, height: display.height)
                 }
+                // Discard pre-pixelation (CHANGE 3): the pre-rendered chunky copy cross-fades in
+                // OVER the sharp image as the card is dragged DOWN, so the photo visibly pixelates
+                // while you pull toward the trash. Opacity is driven by drag-down distance; it is
+                // fully blocky a bit past the discard threshold. On release with .discard, the
+                // pour starts from this same image at this same offset, so the hand-off is
+                // seamless. Only shows when dragging down (drag.height > 0).
+                if let pix = pixPreview, drag.height > 0 {
+                    Image(decorative: pix, scale: 1, orientation: .up)
+                        .resizable().scaledToFit()
+                        .frame(width: display.width, height: display.height)
+                        .opacity(discardPixelateAmount(dragHeight: drag.height, threshold: threshold))
+                }
                 // face markers
                 ForEach(Array(item.faces.enumerated()), id: \.element.id) { _, face in
                     let r = faceOverlayRect(faceRect: face.rect,
@@ -181,7 +206,7 @@ struct ReviewView: View {
             // folder glyph by exitOffset (computed from folderCenter), so the photo tucks INTO the
             // folder as it scales away. No effect at saveFold == 0 (every other action / rest).
             .scaleEffect(x: 1 - saveFold * 0.95,
-                         y: (1 - saveFold * 0.95) * (1 - saveSquash * 0.6),
+                         y: (1 - saveFold * 0.95) * (1 - saveSquash * 0.88),
                          anchor: .center)
             .offset(x: drag.width + exitOffset.width, y: drag.height + exitOffset.height)
             .scaleEffect(exitScale)
@@ -192,9 +217,22 @@ struct ReviewView: View {
                 handleTap(location, imageSize: CGSize(width: item.original.width, height: item.original.height),
                           display: display)
             }
-            .onAppear { cardSize = display }
+            .onAppear { cardSize = display; renderPixPreview(for: item) }
             .onChange(of: display) { _, newValue in cardSize = newValue }
+            // Re-render the pixelated discard preview whenever the front item changes, so the
+            // drag-down preview and the seamless pour always use the current card's pixels (CHANGE 3).
+            .onChange(of: item.id) { _, _ in renderPixPreview(for: item) }
         }
+    }
+
+    /// Pre-render the chunky-pixelated copy of the current obscured card ONCE per item, using the
+    /// SAME pixelation routine/scale as the discard pour (DiscardShatter.pixelated, ~24 blocks
+    /// across). The drag-down preview overlays this; on release the pour reuses the identical
+    /// pixels, which is what makes the live-card -> pour hand-off invisible (CHANGE 3).
+    private func renderPixPreview(for item: ReviewItem) {
+        guard let obscured = queue.obscured(item) else { pixPreview = nil; return }
+        let blockScale = CGFloat(obscured.width) / 24
+        pixPreview = DiscardShatter.pixelated(obscured, scale: blockScale)
     }
 
     private func trustChip(_ item: ReviewItem) -> some View {
@@ -215,9 +253,9 @@ struct ReviewView: View {
     // exit animation + haptics as a swipe.
     private var controlsOpacity: Double { reviewedCount >= fluentAfter ? 0.25 : 0.7 }
 
-    // All four controls share one accent colour (orange placeholder for the not-yet-chosen
-    // key colour). Direction stays readable from position + label, not hue.
-    private let controlAccent: Color = .orange
+    // All four controls share one accent colour (provisional coral placeholder for the
+    // not-yet-chosen key colour). Direction stays readable from position + label, not hue.
+    private let controlAccent: Color = .brandAccent
 
     private var directionalControls: some View {
         ZStack {
@@ -232,7 +270,7 @@ struct ReviewView: View {
             // coordinated to terminate exactly here (see discardTrashBottomInset).
             VStack {
                 Spacer()
-                directionControl("trash.fill", "Discard", controlAccent, .discard)
+                trashControl
                     .scaleEffect(trashBump ? 1.18 : 1)
                     .animation(.spring(response: 0.25, dampingFraction: 0.5), value: trashBump)
                     // Publish this glyph's bounds so the pour terminates exactly here (CHANGE 2).
@@ -270,6 +308,36 @@ struct ReviewView: View {
         .buttonStyle(.plain)
     }
 
+    /// The Discard target. In Deck mode it is the plain translucent control. In Exposé it becomes
+    /// the fixed "trash island" (CHANGE 4): a SOLID, opaque pill that fully occludes the carousel
+    /// thumbnails scrolling behind it, with a reserved well that WIDENS as the user drags a card
+    /// down (driven by `discardArming`) so the well visibly opens as you pull down, then settles.
+    @ViewBuilder
+    private var trashControl: some View {
+        if settings.cardAdvanceStyle == .expose {
+            // Extra horizontal padding opens the well as the drag deepens: a modest gap at rest
+            // (8pt) widening up to ~26pt at full arm, so thumbnails are pushed further behind the
+            // island the more you pull down. SOLID dark fill (not translucent) so thumbnails passing
+            // behind are cleanly occluded, Dynamic-Island style.
+            let wellPad = 8 + discardArming * 18
+            Button { commit(.discard) } label: {
+                VStack(spacing: 4) {
+                    Image(systemName: "trash.fill").font(.title3.bold())
+                    Text("Discard").font(.caption2.bold())
+                }
+                .foregroundStyle(controlAccent)
+                .padding(.horizontal, 12 + wellPad).padding(.vertical, 10)
+                .background(
+                    Capsule().fill(Color(white: 0.08))   // solid, fully occluding island fill
+                )
+            }
+            .buttonStyle(.plain)
+            .animation(.spring(response: 0.3, dampingFraction: 0.7), value: discardArming)
+        } else {
+            directionControl("trash.fill", "Discard", controlAccent, .discard)
+        }
+    }
+
     // MARK: gestures
     private func dragGesture(imageSize: CGSize, display: CGSize) -> some Gesture {
         DragGesture()
@@ -284,37 +352,40 @@ struct ReviewView: View {
         switch action {
         case .save:
             fireCommit(.success)
-            // Fold + file (CHANGE 1): the card collapses (vertical squash + overall shrink toward
-            // zero, colourless) while its centre travels to the REAL folder glyph and tucks in.
-            // The travel vector is screen-centre -> folderCenter (resolved via FolderCenterKey),
-            // so the photo lands on the folder icon rather than a fixed offset. The folder bumps to
-            // receive it; the queue mutates only in the completion (deferred-mutation). ~0.45s.
-            let target = folderTravel()
-            withAnimation(.easeIn(duration: 0.45)) {
-                saveFold = 1
+            // Fold + file (CHANGE 2): two distinct beats so the save reads as a real fold, not a
+            // tilting shrink. The leftover drag lean is cleared in beat 1 so the residual tilt
+            // animates out to zero (the .rotationEffect resolves to 0 as drag -> .zero), and the
+            // card collapses vertically into a thin strip in place. Beat 2 then files the folded
+            // strip INTO the real folder glyph (resolved via FolderCenterKey). The queue mutates
+            // only in the final completion (deferred-mutation). No 3D rotation, no colour.
+            // Beat 1 (~0.18s): fold flat in place. Clear any residual drag so the leftover lean
+            // animates out to zero (no tilt) and the card collapses vertically into a thin strip.
+            withAnimation(.easeOut(duration: 0.18)) {
                 saveSquash = 1
-                exitOffset = target
-                exitScale = 1
-            } completion: {
-                Task { await queue.save() }
-                reviewedCount += 1
-                // Reset card transforms (no animation) so the next card starts clean.
-                saveFold = 0
-                saveSquash = 0
-                exitOffset = .zero
-                exitScale = 1
                 drag = .zero
-                // Folder bump acknowledges the landing.
-                folderBump = true
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { folderBump = false }
+            } completion: {
+                // Beat 2 (~0.25s): file the folded strip INTO the real folder glyph, shrinking to nothing.
+                let target = folderTravel()
+                withAnimation(.easeIn(duration: 0.25)) {
+                    saveFold = 1
+                    exitOffset = target
+                } completion: {
+                    Task { await queue.save() }
+                    reviewedCount += 1
+                    saveFold = 0; saveSquash = 0; exitOffset = .zero; exitScale = 1; drag = .zero
+                    folderBump = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { folderBump = false }
+                }
             }
         case .discard:
             fireCommit(.warning)
-            // The dematerialise IS the exit. Hand the obscured image to DiscardShatter; its
-            // completion (in the body) mutates the queue. The live card is hidden while it plays.
-            // FALLBACK: if the pour underperforms on device, replace this with an animateExit
-            // downward over ~0.25s and a plain queue.discard().
+            // Seamless pour (CHANGE 3): the live card has already pixelated as it was dragged down,
+            // and is sitting at `drag`. Hand that exact offset to DiscardShatter so it starts at the
+            // same position with the same pixels (no reset to full-size centre, no pixelation
+            // restart), then pours into the trash. Its completion (in the body) mutates the queue.
+            // The live card is hidden while it plays.
             if let item = queue.current, let img = queue.obscured(item) {
+                discardInitialOffset = drag
                 shatterImage = img
             } else {
                 queue.discard(); reviewedCount += 1   // fail-safe if rendering failed
