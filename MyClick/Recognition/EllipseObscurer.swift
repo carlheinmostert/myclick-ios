@@ -46,7 +46,7 @@ struct EllipseObscurer: ImageObscuring {
         let base = CIImage(cgImage: image)
 
         guard let mask = featheredEllipseMask(for: boxes, imageHeight: CGFloat(height), extent: extent) else {
-            return image
+            return nil   // fail-closed: never return the clear original when we cannot build the mask
         }
 
         // Radius scales with the largest face so big heads blur enough; min keeps small faces safe.
