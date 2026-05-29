@@ -1,6 +1,10 @@
 import CoreImage
 import CoreGraphics
 
+protocol ImageObscuring {
+    func obscure(_ image: CGImage, blurring boxes: [CGRect]) -> CGImage?
+}
+
 /// Gaussian-blurs the given face regions (top-left pixel coords) and returns a new image.
 /// Everything outside the boxes is preserved byte-for-byte: we draw the original first,
 /// then over-draw only the blurred face patches. Fail-closed is the caller's responsibility
@@ -36,3 +40,5 @@ struct FaceObscurer {
         return ctx.makeImage()
     }
 }
+
+extension FaceObscurer: ImageObscuring {}
