@@ -19,6 +19,13 @@ private struct FakeBodyDetector: HumanBodyDetecting {
     func detectBodies(in image: CGImage) -> [CGRect] { bodies }
 }
 
+/// A second face detector that returns a fixed box regardless of the image — stands in for a future
+/// CoreML detector (e.g. YuNet) so the dual-engine union seam can be exercised without a real model.
+private struct FakeSecondaryDetector: FaceDetecting {
+    let boxes: [FaceBox]
+    func detectFaces(in image: CGImage) throws -> [FaceBox] { boxes }
+}
+
 final class CaptureProcessorTests: XCTestCase {
     private func solid() -> CGImage {
         let ctx = CGContext(data: nil, width: 50, height: 50, bitsPerComponent: 8, bytesPerRow: 200,
@@ -85,5 +92,31 @@ final class CaptureProcessorTests: XCTestCase {
         let proc = CaptureProcessor(detector: TiledFaceDetector(), pipeline: NoFacePipeline())
         let item = proc.process(solid(), roster: [])
         XCTAssertEqual(item?.faces.count, 0, "default real body detector is fail-soft (empty on sim)")
+    }
+
+    // MARK: - Step E: second detector (dual engine)
+
+    func test_secondaryDetector_addsBoxPrimaryMissed_asHiddenFace() {
+        // A solid image has no detectable faces (primary passes find nothing). A secondary detector
+        // reports a box the primary missed — it must surface as a hidden, fail-closed review face,
+        // proving the dual-engine union plumbs through and a face evading the primary is still caught.
+        let extra = FaceBox(rect: CGRect(x: 10, y: 10, width: 20, height: 20))
+        let proc = CaptureProcessor(detector: TiledFaceDetector(), pipeline: NoFacePipeline(),
+                                    secondaryDetectors: [FakeSecondaryDetector(boxes: [extra])])
+        let item = proc.process(solid(), roster: [])
+        XCTAssertEqual(item?.faces.count, 1, "secondary detector box must be unioned into the review")
+        let face = item?.faces.first
+        XCTAssertEqual(face?.isHidden, true, "unmatched -> fail-closed hidden")
+        XCTAssertEqual(face?.isMatch, false, "secondary box went through embed/match and didn't match")
+        XCTAssertEqual(face?.rect, extra.rect, "box surfaces in the original image's coordinates")
+    }
+
+    func test_secondaryDetectors_emptyByDefault_behaviourUnchanged() {
+        // With no secondary detectors (the default), behaviour is byte-for-byte Vision-only: a solid
+        // image still yields zero faces. This guards the seam against being a behaviour change.
+        let proc = CaptureProcessor(detector: TiledFaceDetector(), pipeline: NoFacePipeline())
+        XCTAssertTrue(proc.secondaryDetectors.isEmpty, "default must be Vision-only (no secondaries)")
+        let item = proc.process(solid(), roster: [])
+        XCTAssertEqual(item?.faces.count, 0, "no secondary detectors -> identical to before")
     }
 }

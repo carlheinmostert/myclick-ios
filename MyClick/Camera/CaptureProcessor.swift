@@ -15,6 +15,10 @@ import RecognitionKit
 ///    `temporalUnionEnabled`; see `process(_:roster:recentLiveBoxes:)` for the coordinate caveat.
 ///  - Person-segmentation head fallback (step D, this slice): one extra full-frame Vision human-body
 ///    pass; any body whose head region has no confirmed face gets that head blurred (fail-closed).
+///  - Second detector / dual engine (step E, this slice): each injected `FaceDetecting` runs on the
+///    upright full-res frame and its boxes are unioned in before the final NMS. Defaults to none, so
+///    behaviour is Vision-only until a model is dropped in. A failed secondary pass contributes
+///    nothing (fail-soft) — it can only ever ADD blur, never remove it.
 ///
 /// All candidate boxes are de-duplicated with one non-max-suppression pass before the embed/match
 /// decision. Fail-closed: detection failure returns nil (nothing enters the tray); a face that can't
@@ -43,13 +47,22 @@ struct CaptureProcessor {
     /// live<->still mapping is verified on device.
     let temporalUnionEnabled: Bool
 
+    /// Second-detector / dual-engine seam (spec 4.6). Each `FaceDetecting` runs on the upright
+    /// full-res frame and its boxes are unioned into the candidate set before the final NMS, so a
+    /// face must evade BOTH engines to slip through. Defaults to `[]` — byte-for-byte Vision-only
+    /// behaviour — because the actual model is a PENDING HUMAN DECISION (YuNet is the lead candidate:
+    /// small, Apache-2.0, CoreML-convertible). The seam is ready: a CoreML `FaceDetecting` can be
+    /// dropped in here with no other change. Fail-soft: a secondary failure contributes nothing.
+    let secondaryDetectors: [FaceDetecting]
+
     init(detector: TiledFaceDetector,
          pipeline: RecognitionPipeline,
          baseDetector: FaceDetector = FaceDetector(),
          bodyDetector: HumanBodyDetecting = HumanBodyDetector(),
          rotationAngles: [Double] = [30, -30],
          mergeIoUThreshold: Double = 0.4,
-         temporalUnionEnabled: Bool = false) {
+         temporalUnionEnabled: Bool = false,
+         secondaryDetectors: [FaceDetecting] = []) {
         self.detector = detector
         self.baseDetector = baseDetector
         self.pipeline = pipeline
@@ -57,6 +70,7 @@ struct CaptureProcessor {
         self.rotationAngles = rotationAngles
         self.mergeIoUThreshold = mergeIoUThreshold
         self.temporalUnionEnabled = temporalUnionEnabled
+        self.secondaryDetectors = secondaryDetectors
     }
 
     func process(_ image: CGImage, roster: [EnrolledPerson]) -> ReviewItem? {
@@ -102,6 +116,20 @@ struct CaptureProcessor {
                     .integral.intersection(CGRect(origin: .zero, size: originalSize))
                 guard !r.isEmpty else { continue }
                 candidates.append(FaceBox(rect: r))
+            }
+        }
+
+        // 3b. Second detector / dual engine (step E). Each injected detector runs on the upright
+        // full-res frame; its boxes are unioned in BEFORE the single NMS, exactly like the rotation
+        // passes. Default is none (Vision-only). Fail-soft: a secondary failure contributes nothing
+        // (try?) so a bad model can never crash the capture; it can only ever ADD candidate boxes,
+        // which only ever causes MORE blur (safe). A face must now evade BOTH engines to slip through.
+        for secondary in secondaryDetectors {
+            guard let boxes = try? secondary.detectFaces(in: image) else { continue }
+            for b in boxes {
+                let r = b.rect.integral.intersection(CGRect(origin: .zero, size: originalSize))
+                guard !r.isEmpty else { continue }
+                candidates.append(FaceBox(rect: r, yaw: b.yaw, pitch: b.pitch, roll: b.roll))
             }
         }
 

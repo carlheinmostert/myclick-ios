@@ -1,7 +1,15 @@
 import Vision
 import CoreGraphics
 
-public struct FaceDetector {
+/// Injection seam for an independent face detector (spec section 4 item 6, "dual engine").
+/// `FaceDetector` (Vision) is the only conformer today; a future CoreML detector
+/// (YuNet / SCRFD / RetinaFace) adopts this so its boxes can be unioned with Vision's.
+/// Conformers return [] for a genuine no-face image and throw only on a real failure.
+public protocol FaceDetecting {
+    func detectFaces(in image: CGImage) throws -> [FaceBox]
+}
+
+public struct FaceDetector: FaceDetecting {
     public init() {}
 
     /// Throws if Vision fails. Callers treat a throw as "cannot decide" and fail closed;
