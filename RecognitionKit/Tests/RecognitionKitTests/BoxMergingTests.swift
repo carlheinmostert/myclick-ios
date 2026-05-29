@@ -23,4 +23,14 @@ final class BoxMergingTests: XCTestCase {
         let b = FaceBox(rect: CGRect(x: 100, y: 100, width: 10, height: 10))
         XCTAssertEqual(BoxMerging.nonMaxSuppress([a, b]).count, 2)
     }
+    func test_nms_suppressesContainedBox_evenWithLowIoU() {
+        // A small "eyes" box fully inside the full-face box: IoU is tiny, but it's a sub-region of
+        // the same face, so containment (IoMin) suppression must drop it and keep the full box.
+        let face = FaceBox(rect: CGRect(x: 0, y: 0, width: 100, height: 100))
+        let eyes = FaceBox(rect: CGRect(x: 40, y: 45, width: 20, height: 12))
+        XCTAssertLessThan(BoxMerging.iou(face.rect, eyes.rect), 0.4)   // IoU alone would NOT merge
+        let result = BoxMerging.nonMaxSuppress([face, eyes])
+        XCTAssertEqual(result.count, 1)
+        XCTAssertEqual(result.first?.rect, face.rect)
+    }
 }
