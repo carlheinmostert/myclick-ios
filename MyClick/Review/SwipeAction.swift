@@ -25,6 +25,17 @@ func discardPixelateAmount(dragHeight: CGFloat, threshold: CGFloat) -> CGFloat {
     return min(1, max(0, dragHeight / (threshold * 1.3)))
 }
 
+/// Map a leftward drag distance to a 0...1 SAVE FOLD amount (CHANGE 1), the save mirror of
+/// `discardPixelateAmount`. The card progressively folds as it is dragged LEFT (toward the folder),
+/// driven live by the drag; it is fully folded a bit past the save threshold (at 1.3x threshold), so
+/// the hand-off into the folder continues seamlessly from a nearly-folded card. Rightward or zero
+/// drag -> 0 (no fold); clamped to 1 above 1.3x threshold to the left.
+func saveDragFold(dragWidth: CGFloat, threshold: CGFloat) -> CGFloat {
+    guard threshold > 0 else { return 0 }
+    guard dragWidth < 0 else { return 0 }
+    return min(1, -dragWidth / (threshold * 1.3))
+}
+
 /// Pick the pre-rendered pixelation level to show during the discard DRAG, and how much to blend
 /// toward the next coarser one (CHANGE 2). Given a normalised progress 0...1 across the drag and the
 /// number of selectable levels (the fine -> standard window: levels 0...stop), returns the lower

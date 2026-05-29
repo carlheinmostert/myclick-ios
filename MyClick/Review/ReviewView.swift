@@ -21,6 +21,16 @@ private struct TrashCenterKey: PreferenceKey {
     }
 }
 
+/// Captures the on-screen centre of the Skip (clock) glyph so the skip animation can shrink the card
+/// INTO the real Skip control rather than lifting it to the back (CHANGE 2). Mirrors the
+/// folder/trash anchor pattern.
+private struct SkipCenterKey: PreferenceKey {
+    static var defaultValue: Anchor<CGRect>? = nil
+    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
+        value = nextValue() ?? value
+    }
+}
+
 struct ReviewView: View {
     @ObservedObject var queue: ReviewQueue
     @ObservedObject var settings: AppSettings
@@ -36,8 +46,7 @@ struct ReviewView: View {
     @State private var exitScale: CGFloat = 1
     @State private var exitOpacity: CGFloat = 1    // outgoing card fades slightly as it recedes (skip-to-back, CHANGE 4)
     @State private var entryOffset: CGSize = .zero // an INCOMING card flies in from here (undo slide-in, CHANGE 5)
-    @State private var saveFoldY: CGFloat = 0      // 0 = open card, 1 = HEIGHT collapsed to a sliver (fold crease 1, CHANGE 1)
-    @State private var saveFoldX: CGFloat = 0      // 0 = open card, 1 = WIDTH collapsed to a packet (fold crease 2, CHANGE 1)
+    @State private var saveFold: CGFloat = 0       // 0 = open card, 1 = folded to a packet. Driven LIVE by a leftward drag and ANIMATED to 1 on commit (CHANGE 1)
     @State private var folderBump = false          // folder target gives a small acknowledging bump on landing
     @State private var trashBump = false           // trash target bumps as the discard pour lands
     @State private var skipBump = false            // Skip control bumps as the card tucks to the back (CHANGE 4)
@@ -47,6 +56,7 @@ struct ReviewView: View {
     @State private var rootSize: CGSize = UIScreen.main.bounds.size  // ZStack size, for screen-centre math
     @State private var folderCenter: CGPoint = .zero   // live on-screen centre of the folder glyph (CHANGE 1 target)
     @State private var trashCenter: CGPoint = .zero    // live on-screen centre of the trash glyph (CHANGE 2 pour endpoint)
+    @State private var skipCenter: CGPoint = .zero     // live on-screen centre of the Skip glyph (CHANGE 2 absorb target)
     private let threshold: CGFloat = 90   // tune on device
     private let fluentAfter = 6           // controls quieten once this many cards reviewed
     /// How far above the bottom safe-area inset the Discard (trash) glyph sits, and where the
@@ -131,6 +141,12 @@ struct ReviewView: View {
                     .backgroundPreferenceValue(TrashCenterKey.self) { trashAnchor in
                         let trash = trashAnchor.map { proxy[$0].center } ?? .zero
                         Color.clear
+                            .backgroundPreferenceValue(SkipCenterKey.self) { skipAnchor in
+                                let skip = skipAnchor.map { proxy[$0].center } ?? .zero
+                                Color.clear
+                                    .onAppear { skipCenter = skip }
+                                    .onChange(of: skip) { _, newValue in skipCenter = newValue }
+                            }
                             .onAppear { trashCenter = trash }
                             .onChange(of: trash) { _, newValue in trashCenter = newValue }
                     }
@@ -227,20 +243,23 @@ struct ReviewView: View {
                 }
             }
             .contentShape(Rectangle())
-            // Save fold (CHANGE 1): a colourless TWO-AXIS fold (NO 3D rotation, NO swivel, NO colour).
-            // First the HEIGHT collapses to a sliver (saveFoldY -> 1: top + bottom crease to centre),
-            // then the WIDTH collapses to a packet (saveFoldX -> 1: left + right crease to centre) —
-            // two visible creases, overlapped in commit(.save) so there is no dead pause. Each axis
-            // scales independently to ~0.08, so the card reads as a folded packet, not a uniform
-            // shrink. The packet's centre is carried to the real folder glyph by exitOffset (computed
-            // from folderCenter), so it tucks INTO the folder. No effect at fold == 0 (rest / every
-            // other action). The .rotationEffect below reads 0 once drag is cleared -> no swivel.
-            .scaleEffect(x: 1 - saveFoldX * 0.92, y: 1 - saveFoldY * 0.92, anchor: .center)
+            // Save fold (CHANGE 1): a colourless SINGLE-VALUE fold (NO 3D rotation, NO swivel, NO
+            // colour), DRIVEN LIVE by a leftward drag and ANIMATED to 1 on commit. As the card is
+            // pulled left, `saveFold` ramps 0 -> 1 (see saveDragFold) and the card creases on both
+            // axes — height leading slightly ahead of width so it reads as a fold/crease, not a
+            // uniform shrink. On release with .save the same value animates from its live state to 1
+            // while travelling into the folder (no snap, no restart). A leftward drag that does not
+            // commit springs `saveFold` back to 0. No effect at fold == 0 (rest / every other
+            // action). The .rotationEffect below applies only for RIGHTWARD drag, so the save
+            // direction never swivels.
+            .scaleEffect(x: 1 - saveFold * 0.9,
+                         y: 1 - min(1, saveFold * 1.35) * 0.9,   // height creases a touch ahead of width
+                         anchor: .center)
             .offset(x: drag.width + exitOffset.width + entryOffset.width,
                     y: drag.height + exitOffset.height + entryOffset.height)
             .scaleEffect(exitScale)
             .opacity(exitOpacity)
-            .rotationEffect(.degrees(Double(drag.width / 20)))
+            .rotationEffect(.degrees(drag.width < 0 ? 0 : Double(drag.width / 20)))
             .gesture(dragGesture(imageSize: CGSize(width: item.original.width, height: item.original.height),
                                  display: display))
             .onTapGesture { location in
@@ -294,11 +313,13 @@ struct ReviewView: View {
 
     private var directionalControls: some View {
         ZStack {
-            // up: Skip (clear of the header). Bumps as the card tucks to the back (CHANGE 4).
+            // up: Skip (clear of the header). Bumps as the card is absorbed into it (CHANGE 2).
             VStack {
                 directionControl("clock.arrow.circlepath", "Skip", controlAccent, .skip)
                     .scaleEffect(skipBump ? 1.18 : 1)
                     .animation(.spring(response: 0.25, dampingFraction: 0.5), value: skipBump)
+                    // Publish this glyph's bounds so the skip animation can absorb the card into it (CHANGE 2).
+                    .anchorPreference(key: SkipCenterKey.self, value: .bounds) { $0 }
                     .padding(.top, 96)
                 Spacer()
             }
@@ -380,7 +401,11 @@ struct ReviewView: View {
     // MARK: gestures
     private func dragGesture(imageSize: CGSize, display: CGSize) -> some Gesture {
         DragGesture()
-            .onChanged { drag = $0.translation }
+            .onChanged { value in
+                drag = value.translation
+                // Drive the save fold LIVE off a leftward drag (CHANGE 1). Rightward/zero -> 0.
+                saveFold = saveDragFold(dragWidth: value.translation.width, threshold: threshold)
+            }
             .onEnded { value in
                 let action = swipeAction(translation: value.translation, threshold: threshold)
                 commit(action)
@@ -391,24 +416,20 @@ struct ReviewView: View {
         switch action {
         case .save:
             fireCommit(.impact(flexibility: .rigid))   // crisp single tap
-            // Two-axis FOLD (CHANGE 1): no swivel, no positional jump. Hand the current visual offset
-            // to exitOffset and zero drag (rotation source -> 0) WITHOUT animation, so the card does
-            // not move and the swipe tilt snaps to 0 instantly. Then fold-Y runs first (height crease)
-            // and fold-X + the folder travel overlap it (width crease + file), read as two creases
-            // with no dead pause. The queue mutates only in the completion (deferred-mutation).
+            // Drag-driven FOLD (CHANGE 1): no swivel, no positional jump, no restart. `saveFold`
+            // already holds the live fold value reached during the leftward drag. Hand the current
+            // visual offset to exitOffset and zero drag (rotation source -> 0) WITHOUT animation, so
+            // the card does not move and the tilt stays at 0. Then continue the SAME fold value
+            // seamlessly to 1 while travelling into the folder; because saveFold starts from its live
+            // state there is no jump. The queue mutates only in the completion (deferred-mutation).
             var snap = Transaction(); snap.disablesAnimations = true
-            withTransaction(snap) { exitOffset = drag; drag = .zero }
+            withTransaction(snap) { exitOffset = drag; drag = .zero }   // preserve position; drag->0 so rotation source is 0
             let target = folderTravel()
-            // Fold 1 (~0.14s): collapse HEIGHT to a sliver (top+bottom crease to centre).
-            withAnimation(.easeOut(duration: 0.14)) { saveFoldY = 1 }
-            // Fold 2 (~0.20s, overlapping via .delay): collapse WIDTH to a packet AND file into the
-            // folder. The delay makes the eye read height-fold then width-fold as two creases, with no
-            // dead pause.
-            withAnimation(.easeIn(duration: 0.20).delay(0.07)) { saveFoldX = 1; exitOffset = target } completion: {
+            withAnimation(.easeIn(duration: 0.22)) { saveFold = 1; exitOffset = target } completion: {
                 Task { await queue.save() }
                 reviewedCount += 1
                 var reset = Transaction(); reset.disablesAnimations = true
-                withTransaction(reset) { saveFoldX = 0; saveFoldY = 0; exitOffset = .zero; entryOffset = .zero; drag = .zero }
+                withTransaction(reset) { saveFold = 0; exitOffset = .zero; entryOffset = .zero; drag = .zero }
                 folderBump = true
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { folderBump = false }
             }
@@ -425,17 +446,25 @@ struct ReviewView: View {
             } else {
                 queue.discard(); reviewedCount += 1   // fail-safe if rendering failed
             }
+            // Spring any partial leftward fold back to 0 (a drag that resolved to discard) (CHANGE 1).
+            withAnimation(.spring()) { saveFold = 0 }
         case .skip:
             fireCommit(.impact(weight: .light))
-            // Tuck to the BACK of the stack (CHANGE 4): the card lifts a modest amount, shrinks to
-            // roughly the back-of-deck size and fades slightly, so it reads "it goes to the back, I'll
-            // see it again" — not "it vanished". queue.skip() sends it to the back of the queue, and
-            // the Skip control bumps on arrival. Deferred mutation: the queue changes only at
-            // completion.
-            animateExit(to: CGSize(width: 0, height: -cardSize.height * 0.16),
-                        scale: 0.82, opacity: 0.85, duration: 0.32) {
+            // Absorb INTO the Skip (clock) icon (CHANGE 2): the card travels to the real Skip control
+            // while shrinking to nearly nothing and fading, the same primitive as save filing into
+            // the folder and discard pouring into the trash — not "lift to the back". queue.skip()
+            // sends it to the back of the queue, and the Skip control bumps on arrival. Deferred
+            // mutation: the queue changes only at completion.
+            let target = skipTravel()
+            withAnimation(.easeIn(duration: 0.28)) {
+                exitOffset = target
+                exitScale = 0.06           // shrink into the icon
+                exitOpacity = 0
+            } completion: {
                 queue.skip()
                 reviewedCount += 1
+                var reset = Transaction(); reset.disablesAnimations = true
+                withTransaction(reset) { exitOffset = .zero; exitScale = 1; exitOpacity = 1; entryOffset = .zero; drag = .zero; saveFold = 0 }
                 skipBump = true
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { skipBump = false }
             }
@@ -449,32 +478,12 @@ struct ReviewView: View {
                 await queue.undo()                       // restores the previous item as current
                 var snap = Transaction(); snap.disablesAnimations = true
                 withTransaction(snap) { entryOffset = CGSize(width: rootSize.width, height: 0); drag = .zero }  // start off-screen right
-                withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { entryOffset = .zero }              // slide in
+                withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { entryOffset = .zero; saveFold = 0 } // slide in; clear any partial fold
                 undoBump = true
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { undoBump = false }
             }
         case .none:
-            withAnimation(.spring()) { drag = .zero }
-        }
-    }
-
-    /// Animate the OUTGOING card off-screen, then run `mutate` (the queue change) and reset to a
-    /// neutral position for the next card without animating. iOS 17 `withAnimation(_:completion:)`.
-    /// `opacity` lets the card fade slightly as it recedes (skip-to-back, CHANGE 4); it defaults to a
-    /// full-opacity exit for callers that just slide the card off.
-    private func animateExit(to offset: CGSize, scale: CGFloat, opacity: CGFloat = 1,
-                             duration: Double = 0.28, then mutate: @escaping () -> Void) {
-        withAnimation(.easeIn(duration: duration)) {
-            exitOffset = offset
-            exitScale = scale
-            exitOpacity = opacity
-        } completion: {
-            mutate()
-            exitOffset = .zero
-            exitScale = 1
-            exitOpacity = 1
-            entryOffset = .zero   // ensure a non-undo exit leaves the next card un-offset (CHANGE 5)
-            drag = .zero          // neutral for the next card (no animation)
+            withAnimation(.spring()) { drag = .zero; saveFold = 0 }
         }
     }
 
@@ -489,6 +498,18 @@ struct ReviewView: View {
         let rootCenter = CGPoint(x: rootSize.width / 2, y: rootSize.height / 2)
         return CGSize(width: folderCenter.x - rootCenter.x,
                       height: folderCenter.y - rootCenter.y)
+    }
+
+    /// The offset that carries the card's centre from screen-centre onto the real Skip (clock) glyph
+    /// (CHANGE 2), so the shrinking card is absorbed into the icon. Mirrors `folderTravel()`. Falls
+    /// back to an upward slide if the anchor hasn't resolved yet, so the skip never absorbs to (0,0).
+    private func skipTravel() -> CGSize {
+        guard skipCenter != .zero else {
+            return CGSize(width: 0, height: -rootSize.height * 0.42)
+        }
+        let rootCenter = CGPoint(x: rootSize.width / 2, y: rootSize.height / 2)
+        return CGSize(width: skipCenter.x - rootCenter.x,
+                      height: skipCenter.y - rootCenter.y)
     }
 
     /// Set the flavour then bump the tick so the commit `.sensoryFeedback` fires once.

@@ -37,6 +37,28 @@ final class SwipeActionTests: XCTestCase {
         XCTAssertEqual(discardPixelateAmount(dragHeight: 100, threshold: 0), 0, accuracy: 0.0001)
     }
 
+    // MARK: save drag-driven fold mapping (CHANGE 1)
+    func test_saveFold_rightDrag_isZero() {
+        // rightward drag (undo direction) never folds the save card
+        XCTAssertEqual(saveDragFold(dragWidth: 90, threshold: t), 0, accuracy: 0.0001)
+    }
+    func test_saveFold_zeroDrag_isZero() {
+        XCTAssertEqual(saveDragFold(dragWidth: 0, threshold: t), 0, accuracy: 0.0001)
+    }
+    func test_saveFold_atThreshold_isPartial() {
+        // at exactly the (left) threshold the card is partway folded (1 / 1.3)
+        XCTAssertEqual(saveDragFold(dragWidth: -t, threshold: t), 1 / 1.3, accuracy: 0.0001)
+    }
+    func test_saveFold_at1Point3xThreshold_isOne() {
+        XCTAssertEqual(saveDragFold(dragWidth: -t * 1.3, threshold: t), 1, accuracy: 0.0001)
+    }
+    func test_saveFold_aboveClamps_toOne() {
+        XCTAssertEqual(saveDragFold(dragWidth: -t * 5, threshold: t), 1, accuracy: 0.0001)
+    }
+    func test_saveFold_zeroThreshold_isZero() {
+        XCTAssertEqual(saveDragFold(dragWidth: -100, threshold: 0), 0, accuracy: 0.0001)
+    }
+
     // MARK: discard drag-down block-size ramp (CHANGE 2)
     // stop == 2 mirrors the [w/48, w/34, w/24, w/13, w/7] set: the drag ramps across levels 0..2.
     func test_dragLevel_start_isFinest() {
