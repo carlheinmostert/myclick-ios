@@ -1,64 +1,154 @@
 import SwiftUI
 import CoreGraphics
+import UIKit
 import RecognitionKit
 
-/// Drives enrolment: shows a live preview, captures ~N multi-angle templates of a SINGLE face,
-/// and produces an EnrolledPerson. Not @MainActor; @Published mutations are dispatched to main.
-/// We keep the embedding, never the image.
-final class EnrolmentModel: NSObject, ObservableObject {
-    static let targetTemplates = 6
+/// The six guided enrolment poses, in capture order.
+enum EnrolmentPose: Int, CaseIterable, Identifiable {
+    case straight, left, right, up, down, smile
+    var id: Int { rawValue }
 
+    var instruction: String {
+        switch self {
+        case .straight: return "Look straight at the camera"
+        case .left:     return "Slowly turn your head LEFT"
+        case .right:    return "Slowly turn your head RIGHT"
+        case .up:       return "Tip your head UP"
+        case .down:     return "Tip your head DOWN"
+        case .smile:    return "Look straight and smile"
+        }
+    }
+
+    var iconName: String {
+        switch self {
+        case .straight: return "face.smiling"
+        case .left:     return "arrow.left"
+        case .right:    return "arrow.right"
+        case .up:       return "arrow.up"
+        case .down:     return "arrow.down"
+        case .smile:    return "face.smiling.inverse"
+        }
+    }
+}
+
+/// Guided enrolment: prompts one pose at a time, auto-captures a template when the head pose
+/// matches and is held briefly, buzzes, and advances. Captures one embedding per pose so a
+/// single pose can be redone. Not @MainActor; @Published mutations are dispatched to main.
+final class EnrolmentModel: NSObject, ObservableObject {
     @Published var name: String = ""
     @Published var previewImage: CGImage?
-    @Published private(set) var capturedCount: Int = 0
+    @Published private(set) var currentPose: EnrolmentPose = .straight
+    @Published private(set) var captured: Set<EnrolmentPose> = []
+    @Published private(set) var cameraIsFront: Bool = true
 
-    // Enrolment defaults to the selfie camera so you can enrol your own face.
-    let camera = CameraSession(position: .front)
+    let camera: CameraSession
     private let pipeline: RecognitionPipeline
-    private var templates: [Embedding] = []
-    private let lock = NSLock()   // guards `templates` across the camera background queue
+    private let haptic = UINotificationFeedbackGenerator()
+
+    // Canonical state guarded by `lock` (touched from the camera background queue + UI).
+    private let lock = NSLock()
+    private var templates: [EnrolmentPose: Embedding] = [:]
+    private var workingPose: EnrolmentPose = .straight
+    private var holdCount = 0
+    private let holdFramesRequired = 4   // debounce: ignore blurry mid-movement frames
 
     init(pipeline: RecognitionPipeline) {
         self.pipeline = pipeline
+        self.camera = CameraSession(position: .front)   // selfie by default; flip for others
         super.init()
         camera.delegate = self
     }
 
-    nonisolated static func acceptsFrame(faceCount: Int) -> Bool { faceCount == 1 }
-    nonisolated static func isComplete(templateCount: Int, target: Int = targetTemplates) -> Bool {
-        templateCount >= target
+    static let allPoses = EnrolmentPose.allCases
+
+    static func isComplete(capturedCount: Int) -> Bool { capturedCount >= allPoses.count }
+
+    /// Whether the live head pose satisfies a target pose. The front camera is mirrored, which
+    /// flips apparent left/right, so we negate yaw for the front camera. Signs/thresholds are
+    /// tuned on device (flip a single comparison if "left" triggers on a right turn, etc.).
+    static func matches(_ pose: EnrolmentPose, yaw: Double, pitch: Double, cameraIsFront: Bool,
+                        center: Double = 0.12, turn: Double = 0.22, nod: Double = 0.16) -> Bool {
+        let y = cameraIsFront ? -yaw : yaw
+        switch pose {
+        case .straight, .smile: return abs(y) < center && abs(pitch) < center
+        case .left:  return y < -turn
+        case .right: return y >  turn
+        case .up:    return pitch >  nod
+        case .down:  return pitch < -nod
+        }
     }
 
-    func start() { camera.configure(); camera.start() }
+    func start() { haptic.prepare(); camera.configure(); camera.start() }
     func stop() { camera.stop() }
 
-    /// Called per live frame on a background queue. Accepts only exactly-one-face frames,
-    /// embeds the single face crop, and keeps the template. The frame itself is not retained.
-    func offer(frame: CGImage) {
+    func flipCamera() {
+        camera.switchCamera()
+        // camera.position updates on the camera queue; mirror it for the UI/label.
+        DispatchQueue.main.async { self.cameraIsFront = (self.camera.position == .front) }
+    }
+
+    /// Re-capture a single pose: clear it and make it the current target.
+    func redo(_ pose: EnrolmentPose) {
+        lock.lock()
+        templates[pose] = nil
+        workingPose = pose
+        holdCount = 0
+        let capturedNow = Set(templates.keys)
+        lock.unlock()
+        captured = capturedNow
+        currentPose = pose
+    }
+
+    func finishedPerson() -> EnrolledPerson? {
+        lock.lock(); let t = templates; lock.unlock()
+        guard Self.isComplete(capturedCount: t.count), !name.isEmpty else { return nil }
+        let ordered = Self.allPoses.compactMap { t[$0] }
+        return EnrolledPerson(name: name, templates: ordered)
+    }
+
+    /// Called per live frame on the camera background queue.
+    private func offer(frame: CGImage, cameraIsFront: Bool) {
         DispatchQueue.main.async { self.previewImage = frame }
 
-        lock.lock(); let alreadyDone = Self.isComplete(templateCount: templates.count); lock.unlock()
-        guard !alreadyDone else { return }
+        lock.lock(); let target = workingPose; let done = templates.count >= Self.allPoses.count; lock.unlock()
+        guard !done else { return }
 
         guard let faces = try? pipeline.detectFaces(in: frame),
-              Self.acceptsFrame(faceCount: faces.count),
+              faces.count == 1,
+              let yaw = faces[0].yaw, let pitch = faces[0].pitch else {
+            lock.lock(); holdCount = 0; lock.unlock()   // no single clear face -> reset hold
+            return
+        }
+
+        guard Self.matches(target, yaw: yaw, pitch: pitch, cameraIsFront: cameraIsFront) else {
+            lock.lock(); holdCount = 0; lock.unlock()
+            return
+        }
+
+        lock.lock(); holdCount += 1; let ready = holdCount >= holdFramesRequired; lock.unlock()
+        guard ready,
               let crop = frame.cropping(to: faces[0].rect),
               let embedding = try? pipeline.embed(face: crop) else { return }
 
-        lock.lock(); templates.append(embedding); let count = templates.count; lock.unlock()
-        DispatchQueue.main.async { self.capturedCount = count }
-    }
+        lock.lock()
+        templates[target] = embedding
+        holdCount = 0
+        workingPose = Self.allPoses.first { templates[$0] == nil } ?? target
+        let capturedNow = Set(templates.keys)
+        let nextPose = workingPose
+        lock.unlock()
 
-    /// The enrolled person, once enough templates are captured and a name is set.
-    func finishedPerson() -> EnrolledPerson? {
-        lock.lock(); let captured = templates; lock.unlock()
-        guard Self.isComplete(templateCount: captured.count), !name.isEmpty else { return nil }
-        return EnrolledPerson(name: name, templates: captured)
+        DispatchQueue.main.async {
+            self.captured = capturedNow
+            self.currentPose = nextPose
+            self.haptic.notificationOccurred(.success)   // buzz: this pose was captured
+        }
     }
 }
 
 extension EnrolmentModel: CameraSessionDelegate {
     func cameraSession(_ s: CameraSession, didOutput frame: CGImage) {
-        offer(frame: frame)
+        // s.position is updated on this same camera queue, so reading it here is consistent.
+        offer(frame: frame, cameraIsFront: s.position == .front)
     }
 }

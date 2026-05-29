@@ -12,29 +12,48 @@ struct EnrolmentView: View {
     }
 
     var body: some View {
-        VStack(spacing: 16) {
-            ZStack {
+        VStack(spacing: 14) {
+            ZStack(alignment: .topTrailing) {
                 Color.black
                 if let img = model.previewImage {
                     Image(decorative: img, scale: 1, orientation: .up).resizable().scaledToFit()
                 } else {
                     ProgressView().tint(.white)
                 }
+                Button { model.flipCamera() } label: {
+                    Image(systemName: "arrow.triangle.2.circlepath.camera")
+                        .font(.title3).foregroundStyle(.white).padding(10)
+                }
             }
-            .frame(height: 360)
+            .frame(height: 340)
             .clipped()
 
-            Text("Captured \(model.capturedCount)/\(EnrolmentModel.targetTemplates) angles")
-                .font(.headline)
-            Text("Point the camera at one face and move slowly through a few angles.")
+            Text(model.currentPose.instruction).font(.title3.weight(.semibold))
+                .multilineTextAlignment(.center)
+
+            HStack(spacing: 14) {
+                ForEach(EnrolmentModel.allPoses) { pose in
+                    let done = model.captured.contains(pose)
+                    Image(systemName: done ? "checkmark.circle.fill" : pose.iconName)
+                        .font(.title2)
+                        .foregroundStyle(done ? .green : (pose == model.currentPose ? .primary : .secondary))
+                        .scaleEffect(pose == model.currentPose && !done ? 1.25 : 1.0)
+                        .animation(.easeInOut(duration: 0.2), value: model.currentPose)
+                        .onTapGesture { if done { model.redo(pose) } }   // tap a done pose to redo it
+                }
+            }
+            .padding(.vertical, 4)
+
+            Text("\(model.captured.count)/\(EnrolmentModel.allPoses.count) captured  -  tap a tick to redo it")
                 .font(.footnote).foregroundStyle(.secondary)
+
             TextField("Name", text: $model.name).textFieldStyle(.roundedBorder).padding(.horizontal)
 
             Button("Save") {
                 if let person = model.finishedPerson() { onSave(person); dismiss() }
             }
             .buttonStyle(.borderedProminent)
-            .disabled(!EnrolmentModel.isComplete(templateCount: model.capturedCount) || model.name.isEmpty)
+            .disabled(!EnrolmentModel.isComplete(capturedCount: model.captured.count) || model.name.isEmpty)
 
             Spacer()
         }
