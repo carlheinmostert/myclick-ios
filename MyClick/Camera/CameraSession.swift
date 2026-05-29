@@ -38,10 +38,9 @@ final class CameraSession: NSObject {
         if session.canAddOutput(videoOutput) { session.addOutput(videoOutput) }
         if session.canAddOutput(photoOutput) { session.addOutput(photoOutput) }
         session.commitConfiguration()
-        applyConnectionSettings()
     }
 
-    /// Flip between front and back cameras, reapplying portrait rotation and front mirroring.
+    /// Flip between the rear (photograph others) and front (selfie) cameras.
     func switchCamera() {
         queue.async {
             self.session.beginConfiguration()
@@ -49,7 +48,6 @@ final class CameraSession: NSObject {
             self.position = (self.position == .back) ? .front : .back
             self.addInput(for: self.position)
             self.session.commitConfiguration()
-            self.applyConnectionSettings()
         }
     }
 
@@ -59,20 +57,6 @@ final class CameraSession: NSObject {
               session.canAddInput(input) else { return }
         session.addInput(input)
         videoInput = input
-    }
-
-    /// Rotate preview + capture to portrait, and mirror the front camera so it reads like a selfie.
-    private func applyConnectionSettings() {
-        let mirror = (position == .front)
-        for connection in [videoOutput.connection(with: .video), photoOutput.connection(with: .video)] {
-            guard let connection else { continue }
-            // 90 degrees presents the landscape sensor upright when the phone is held in portrait.
-            if connection.isVideoRotationAngleSupported(90) { connection.videoRotationAngle = 90 }
-            if connection.isVideoMirroringSupported {
-                connection.automaticallyAdjustsVideoMirroring = false
-                connection.isVideoMirrored = mirror
-            }
-        }
     }
 
     func start() { queue.async { if !self.session.isRunning { self.session.startRunning() } } }
@@ -86,9 +70,16 @@ final class CameraSession: NSObject {
         }
     }
 
+    /// Orientation to make a portrait-held capture upright. Setting it on the connection proved
+    /// unreliable for the video-data output, so we rotate the image deterministically instead.
+    /// Rear: rotate 90deg (.right). Front: rotate + mirror so it reads like a selfie (.leftMirrored).
+    private func uprightOrientation() -> CGImagePropertyOrientation {
+        position == .front ? .leftMirrored : .right
+    }
+
     private func cgImage(from buffer: CMSampleBuffer) -> CGImage? {
         guard let pb = CMSampleBufferGetImageBuffer(buffer) else { return nil }
-        let ci = CIImage(cvPixelBuffer: pb)
+        let ci = CIImage(cvPixelBuffer: pb).oriented(uprightOrientation())
         return ciContext.createCGImage(ci, from: ci.extent)
     }
 }
@@ -106,7 +97,7 @@ extension CameraSession: AVCaptureVideoDataOutputSampleBufferDelegate {
 extension CameraSession: AVCapturePhotoCaptureDelegate {
     func photoOutput(_ o: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto,
                      error: Error?) {
-        let image = CameraSession.cgImage(from: photo, error: error)
+        let image = cgImage(from: photo, error: error)
         queue.async {
             let completion = self.photoCompletion
             self.photoCompletion = nil
@@ -115,13 +106,20 @@ extension CameraSession: AVCapturePhotoCaptureDelegate {
     }
 
     /// cgImageRepresentation() can be nil for some capture formats (e.g. HEIC); fall back to
-    /// decoding the file representation so the shutter does not silently fail.
-    private static func cgImage(from photo: AVCapturePhoto, error: Error?) -> CGImage? {
+    /// decoding the file representation. Apply the same upright orientation as the live preview.
+    private func cgImage(from photo: AVCapturePhoto, error: Error?) -> CGImage? {
         guard error == nil else { return nil }
-        if let cg = photo.cgImageRepresentation() { return cg }
-        guard let data = photo.fileDataRepresentation(),
-              let src = CGImageSourceCreateWithData(data as CFData, nil),
-              let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
-        return cg
+        let base: CGImage?
+        if let cg = photo.cgImageRepresentation() {
+            base = cg
+        } else if let data = photo.fileDataRepresentation(),
+                  let src = CGImageSourceCreateWithData(data as CFData, nil) {
+            base = CGImageSourceCreateImageAtIndex(src, 0, nil)
+        } else {
+            base = nil
+        }
+        guard let cg = base else { return nil }
+        let ci = CIImage(cgImage: cg).oriented(uprightOrientation())
+        return ciContext.createCGImage(ci, from: ci.extent)
     }
 }
