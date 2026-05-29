@@ -18,6 +18,13 @@ struct ReviewView: View {
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
+            if queue.count > 0 {
+                CardStackBackground(
+                    style: settings.cardAdvanceStyle,
+                    upcoming: Array(queue.items.dropFirst()),
+                    render: { item in queue.obscured(item).map { Image(decorative: $0, scale: 1, orientation: .up) } }
+                )
+            }
             if let item = queue.current {
                 card(for: item)
             } else {
@@ -50,6 +57,10 @@ struct ReviewView: View {
                 }
             }
             if let item = queue.current { trustChip(item) }
+            Picker("", selection: $settings.cardAdvanceStyle) {
+                ForEach(CardAdvanceStyle.allCases) { Text($0.label).tag($0) }
+            }
+            .pickerStyle(.segmented).frame(width: 160)
             Spacer()
         }
         .padding(.horizontal, 16).padding(.top, 8)
