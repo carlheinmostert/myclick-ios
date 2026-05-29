@@ -11,8 +11,13 @@ struct ReviewView: View {
     @State private var commitTick = 0
     @State private var committedFeedback: SensoryFeedback = .success
     @State private var shatterImage: CGImage?     // non-nil while the discard animation plays
-    @State private var savePulse = false          // brief green pulse on save
+    @State private var exitOffset: CGSize = .zero // the outgoing card flies here, then the queue mutates
+    @State private var exitScale: CGFloat = 1
+    @State private var saveGlow = false           // green edge glow riding the card as it docks to Photos
+    @State private var cardSize: CGSize = UIScreen.main.bounds.size  // captured from the card's GeometryReader
+    @State private var reviewedCount = 0          // controls fade once the user is fluent
     private let threshold: CGFloat = 90   // tune on device
+    private let fluentAfter = 6           // controls quieten once this many cards reviewed
 
     /// The action the current drag would commit to right now (drives the armed pulse).
     private var activeCue: SwipeAction { swipeAction(translation: drag, threshold: threshold) }
@@ -28,19 +33,22 @@ struct ReviewView: View {
                 )
             }
             if let item = queue.current {
-                card(for: item)
+                // Hide the live card while the shatter plays, so we don't see it sitting under the burst.
+                if shatterImage == nil { card(for: item) }
+                directionalControls
             } else {
                 emptyState
             }
             header
             if let img = shatterImage {
-                DiscardShatter(image: img) { shatterImage = nil }
-                    .ignoresSafeArea()
-            }
-            if savePulse {
-                Color.green.opacity(0.25).ignoresSafeArea()
-                    .overlay(Image(systemName: "checkmark.circle.fill").font(.system(size: 80)).foregroundStyle(.green))
-                    .transition(.opacity)
+                DiscardShatter(image: img) {
+                    // The shatter IS the discard exit: mutate the queue only when the burst finishes.
+                    queue.discard()
+                    shatterImage = nil
+                    drag = .zero
+                    reviewedCount += 1
+                }
+                .ignoresSafeArea()
             }
         }
         // Armed pulse: a soft tap the instant a drag crosses into an actionable zone, so you
@@ -114,8 +122,15 @@ struct ReviewView: View {
                 }
                 dragCue
             }
+            // Green "docking to Photos" glow rides the card as it flies left on save.
+            .overlay {
+                RoundedRectangle(cornerRadius: 18)
+                    .strokeBorder(Color.green, lineWidth: 6)
+                    .opacity(saveGlow ? 0.9 : 0)
+            }
             .contentShape(Rectangle())
-            .offset(drag)
+            .offset(x: drag.width + exitOffset.width, y: drag.height + exitOffset.height)
+            .scaleEffect(exitScale)
             .rotationEffect(.degrees(Double(drag.width / 20)))
             .gesture(dragGesture(imageSize: CGSize(width: item.original.width, height: item.original.height),
                                  display: display))
@@ -123,6 +138,8 @@ struct ReviewView: View {
                 handleTap(location, imageSize: CGSize(width: item.original.width, height: item.original.height),
                           display: display)
             }
+            .onAppear { cardSize = display }
+            .onChange(of: display) { _, newValue in cardSize = newValue }
         }
     }
 
@@ -153,6 +170,56 @@ struct ReviewView: View {
             .padding(24)
     }
 
+    // MARK: directional gesture controls (discoverability + tap targets)
+    // Laid out around the card in their swipe directions so the layout teaches the gesture map:
+    //              [ up: Discard, red ]
+    // [ left: Save, green ]  photo  [ right: Undo, blue ]
+    //              [ down: Skip, grey ]
+    // They start prominent and quieten once the user is fluent. Tapping routes through commit(_:)
+    // so taps fire the same exit animation + haptics as a swipe.
+    private var controlsOpacity: Double { reviewedCount >= fluentAfter ? 0.25 : 0.7 }
+
+    private var directionalControls: some View {
+        ZStack {
+            // up: Discard (clear of the header)
+            VStack {
+                directionControl("arrow.up", "Discard", .red, .discard)
+                    .padding(.top, 96)
+                Spacer()
+            }
+            // down: Skip (above the Exposé strip area)
+            VStack {
+                Spacer()
+                directionControl("arrow.down", "Skip", .gray, .skip)
+                    .padding(.bottom, 120)
+            }
+            // left: Save / right: Undo
+            HStack {
+                directionControl("arrow.left", "Save", .green, .save)
+                    .padding(.leading, 12)
+                Spacer()
+                directionControl("arrow.right", "Undo", .blue, .undo)
+                    .padding(.trailing, 12)
+            }
+        }
+        .opacity(controlsOpacity)
+        .animation(.easeInOut(duration: 0.4), value: controlsOpacity)
+        .allowsHitTesting(true)
+    }
+
+    private func directionControl(_ symbol: String, _ label: String, _ color: Color, _ action: SwipeAction) -> some View {
+        Button { commit(action) } label: {
+            VStack(spacing: 4) {
+                Image(systemName: symbol).font(.title3.bold())
+                Text(label).font(.caption2.bold())
+            }
+            .foregroundStyle(color)
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            .background(.black.opacity(0.35), in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
     // MARK: gestures
     private func dragGesture(imageSize: CGSize, display: CGSize) -> some Gesture {
         DragGesture()
@@ -167,32 +234,60 @@ struct ReviewView: View {
         switch action {
         case .save:
             fireCommit(.success)
-            Task {
-                withAnimation(.easeOut(duration: 0.25)) { savePulse = true }
-                await queue.save()
-                withAnimation { savePulse = false }
-                resetDrag()
+            // Fly the card off-screen left with a slight shrink and a green glow, THEN save.
+            withAnimation(.easeOut(duration: 0.18)) { saveGlow = true }
+            animateExit(to: CGSize(width: -cardSize.width * 1.3, height: 0), scale: 0.85) {
+                saveGlow = false
+                Task { await queue.save() }
+                reviewedCount += 1
             }
         case .discard:
             fireCommit(.warning)
-            // FALLBACK: if the shatter underperforms on device, replace these two lines with a
-            // restrained card .scaleEffect(to: 0) + red overlay over 0.25s.
+            // The shatter IS the exit. Hand the obscured image to DiscardShatter; its completion
+            // (in the body) mutates the queue. The live card is hidden while the burst plays.
+            // FALLBACK: if the shatter underperforms on device, replace this with an animateExit
+            // upward + red overlay over ~0.25s and a plain queue.discard().
             if let item = queue.current, let img = queue.obscured(item) {
                 shatterImage = img
-                queue.discard()   // remove from the model immediately; the overlay plays over the gap
+            } else {
+                queue.discard(); reviewedCount += 1   // fail-safe if rendering failed
             }
-            resetDrag()
-        case .skip:    fireCommit(.impact(weight: .light));  queue.skip(); resetDrag()
-        case .undo:    fireCommit(.selection);               Task { await queue.undo(); resetDrag() }
-        case .none:    withAnimation(.spring()) { drag = .zero }
+        case .skip:
+            fireCommit(.impact(weight: .light))
+            // Tuck the card down and shrink it (it's going to the back of the queue), THEN skip.
+            animateExit(to: CGSize(width: 0, height: cardSize.height * 0.95), scale: 0.6) {
+                queue.skip()
+                reviewedCount += 1
+            }
+        case .undo:
+            fireCommit(.selection)
+            // Keep it simple: spring the drag back and restore; the restored card just appears.
+            withAnimation(.spring(duration: 0.25)) { drag = .zero }
+            Task { await queue.undo() }
+        case .none:
+            withAnimation(.spring()) { drag = .zero }
         }
     }
+
+    /// Animate the OUTGOING card off-screen, then run `mutate` (the queue change) and reset to a
+    /// neutral position for the next card without animating. iOS 17 `withAnimation(_:completion:)`.
+    private func animateExit(to offset: CGSize, scale: CGFloat, then mutate: @escaping () -> Void) {
+        withAnimation(.easeIn(duration: 0.28)) {
+            exitOffset = offset
+            exitScale = scale
+        } completion: {
+            mutate()
+            exitOffset = .zero
+            exitScale = 1
+            drag = .zero   // neutral for the next card (no animation)
+        }
+    }
+
     /// Set the flavour then bump the tick so the commit `.sensoryFeedback` fires once.
     private func fireCommit(_ feedback: SensoryFeedback) {
         committedFeedback = feedback
         commitTick += 1
     }
-    private func resetDrag() { withAnimation(.spring(duration: 0.25)) { drag = .zero } }
 
     private func handleTap(_ location: CGPoint, imageSize: CGSize, display: CGSize) {
         if let idx = faceIndex(atDisplayPoint: location, imageSize: imageSize, displaySize: display,
