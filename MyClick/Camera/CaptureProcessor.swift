@@ -35,7 +35,12 @@ struct CaptureProcessor {
     let bodyDetector: HumanBodyDetecting
 
     /// In-plane rotations (degrees, CCW on-screen) for the rotation passes, in addition to the
-    /// upright (0deg) tiled pass. Tunable: spec says "start 0, +/-30"; +/-90 can be appended later.
+    /// upright (0deg) tiled pass. Tunable. Default is the spec's escalation `[30, -30, 90, -90]`: the
+    /// +/-30 pair recovers moderately tilted heads, and the +/-90 pair makes a near-sideways / reclined
+    /// head appear upright in a rotated pass so the detector locks it (a ~90deg-tilted head is otherwise
+    /// missed). Each angle is a FULL-frame Vision pass — NOT cross-multiplied with tiling (spec 7) — so
+    /// the +/-90 pair adds exactly two more full-frame detections per shutter. `RotatedBoxMapping.unmap`
+    /// is angle-agnostic and handles +/-90 directly.
     let rotationAngles: [Double]
 
     /// IoU threshold for the final merge across all passes. Matches the tiled detector's default.
@@ -59,7 +64,7 @@ struct CaptureProcessor {
          pipeline: RecognitionPipeline,
          baseDetector: FaceDetector = FaceDetector(),
          bodyDetector: HumanBodyDetecting = HumanBodyDetector(),
-         rotationAngles: [Double] = [30, -30],
+         rotationAngles: [Double] = [30, -30, 90, -90],
          mergeIoUThreshold: Double = 0.4,
          temporalUnionEnabled: Bool = false,
          secondaryDetectors: [FaceDetecting] = []) {

@@ -140,4 +140,38 @@ final class CaptureProcessorTests: XCTestCase {
         let item = proc.process(solid(), roster: [])
         XCTAssertEqual(item?.faces.count, 0, "no secondary detectors -> identical to before")
     }
+
+    // MARK: - Rotation passes: tilted-head recall
+
+    func test_defaultRotationAngles_includePlusMinus90_forTiltedHeads() {
+        // The default escalation is [30, -30, 90, -90]: the +/-30 pair recovers moderate tilt, the
+        // +/-90 pair makes a near-sideways / reclined head appear upright in a rotated pass so the
+        // detector locks it. Assert BOTH +90 and -90 are present (and the original +/-30 pair too).
+        let proc = CaptureProcessor(detector: TiledFaceDetector(), pipeline: NoFacePipeline())
+        XCTAssertTrue(proc.rotationAngles.contains(90), "default must include a +90 pass")
+        XCTAssertTrue(proc.rotationAngles.contains(-90), "default must include a -90 pass")
+        XCTAssertTrue(proc.rotationAngles.contains(30), "default must keep the +30 pass")
+        XCTAssertTrue(proc.rotationAngles.contains(-30), "default must keep the -30 pass")
+    }
+
+    func test_rotationUnion_mapsPlusMinus90BoxesBackIntoFrame() {
+        // The existing rotation-union behaviour must still hold for the new +/-90 angles: a box detected
+        // in the rotated canvas maps back to a valid, in-bounds rect in the original frame (the union
+        // step then NMS-merges it). RotatedBoxMapping.unmap is angle-agnostic; exercise it at +/-90 to
+        // prove the new passes contribute usable boxes (not the off-frame / empty rects the processor
+        // would otherwise drop). A 50x90 frame rotated +/-90 becomes a 90x50 canvas.
+        let original = CGSize(width: 50, height: 90)
+        let rotated = CGSize(width: 90, height: 50)   // dims swap at +/-90
+        let canvasBox = CGRect(x: 30, y: 18, width: 16, height: 16)   // a face found in the rotated canvas
+        for angle in [90.0, -90.0] {
+            let mapped = RotatedBoxMapping.unmap(canvasBox, degrees: angle,
+                                                 originalSize: original, rotatedSize: rotated)
+                .integral.intersection(CGRect(origin: .zero, size: original))
+            XCTAssertFalse(mapped.isEmpty, "a +/-90 rotated box must map back to a non-empty in-frame rect")
+            XCTAssertGreaterThanOrEqual(mapped.minX, 0)
+            XCTAssertGreaterThanOrEqual(mapped.minY, 0)
+            XCTAssertLessThanOrEqual(mapped.maxX, original.width)
+            XCTAssertLessThanOrEqual(mapped.maxY, original.height)
+        }
+    }
 }
