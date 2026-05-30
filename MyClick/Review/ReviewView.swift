@@ -131,6 +131,10 @@ struct ReviewView: View {
     private let doubleTapZoom: CGFloat = 2.5  // the zoomed level a double-tap toggles to
     /// Effective (live) zoom = committed zoom times the in-progress pinch factor, clamped.
     private var liveZoom: CGFloat { min(maxZoom, max(minZoom, zoom * magnifyInProgress)) }
+    /// True whenever the card is zoomed past fit (build 39). Zooming in is an INSPECT/FIX mode: the
+    /// four triage controls fade out + go non-interactive, the trust chip hides, and a reset-zoom
+    /// button appears top-right. A tiny epsilon avoids flicker at the exact fit boundary.
+    private var zoomed: Bool { liveZoom > minZoom + 0.001 }
     /// Effective (live) pan = committed pan plus the in-progress drag delta. Forced to .zero at fit
     /// so a fit-scale card is never offset.
     private var livePan: CGSize {
@@ -214,7 +218,13 @@ struct ReviewView: View {
                         .padding(.bottom, ReviewView.carouselBottomPad)
                     }
                 }
+                // Zoom is an inspect/fix mode (build 39): the four triage controls fade out and stop
+                // taking taps while zoomed, so the only things live are pan / pinch / tap-to-add-face /
+                // the ellipse handles / the scrubber / the reset-zoom + close buttons.
                 directionalControls
+                    .opacity(zoomed ? 0 : 1)
+                    .allowsHitTesting(!zoomed)
+                    .animation(.easeInOut(duration: 0.2), value: zoomed)
             } else {
                 emptyState
             }
@@ -289,10 +299,11 @@ struct ReviewView: View {
         }
     }
 
-    // MARK: header (counter + exit + trust chip)
+    // MARK: header (counter + exit + trust chip + reset-zoom)
     private var header: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
+            HStack(spacing: 12) {
+                // Close X — ALWAYS visible (build 39).
                 Button { dismiss() } label: {
                     Image(systemName: "xmark").font(.title3.bold()).foregroundStyle(.white)
                         .padding(10).background(.black.opacity(0.4), in: Circle())
@@ -303,11 +314,23 @@ struct ReviewView: View {
                         .padding(.horizontal, 12).padding(.vertical, 6)
                         .background(.black.opacity(0.4), in: Capsule())
                 }
+                // Reset-zoom — TOP-RIGHT, opposite the close X (build 39). Visible ONLY while zoomed;
+                // tapping animates back to fit. Double-tap-to-toggle-fit stays the shortcut.
+                if zoomed {
+                    Button { resetZoom() } label: {
+                        Image(systemName: "arrow.down.right.and.arrow.up.left")
+                            .font(.title3.bold()).foregroundStyle(.white)
+                            .padding(10).background(.black.opacity(0.4), in: Circle())
+                    }
+                    .transition(.opacity)
+                }
             }
-            if let item = queue.current { trustChip(item) }
+            // Trust chip — hidden while zoomed (clutter in inspect mode, build 39).
+            if let item = queue.current, !zoomed { trustChip(item) }
             Spacer()
         }
         .padding(.horizontal, 16).padding(.top, 8)
+        .animation(.easeInOut(duration: 0.2), value: zoomed)
     }
 
     private var emptyState: some View {
@@ -751,6 +774,15 @@ struct ReviewView: View {
         withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
             zoom = doubleTapZoom
             pan = clamped
+        }
+    }
+
+    /// Reset-zoom (build 39): animate the card back to fit-centre and clear any in-progress
+    /// pinch/pan accumulators, so the four triage controls fade back in and the trust chip returns.
+    /// Same fit target a double-tap-out uses; driven by the top-right reset button.
+    private func resetZoom() {
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+            zoom = 1; pan = .zero; magnifyInProgress = 1; panInProgress = .zero
         }
     }
 
