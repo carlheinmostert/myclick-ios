@@ -71,20 +71,14 @@ struct ReviewView: View {
     // ellipse. A tap on a manual ellipse selects it (see handleTap); a tap on empty space deselects;
     // deleting clears it so no dangling id survives. Reset to nil whenever the focus card changes.
     @State private var selectedManualFaceId: UUID?
-    // Zoom/pan (build 31): a single transform on the whole card group (image + face markers + manual
-    // ellipses) so they stay perfectly aligned at any zoom. `zoom`/`pan` are the committed values;
-    // the *InProgress accumulators hold the live magnify/pan deltas so the gesture tracks the finger
-    // without re-reading the committed state mid-gesture. The effective transform is
-    // `.scaleEffect(zoom * magnifyInProgress).offset(pan + panInProgress)` (see liveZoom/livePan).
-    @State private var zoom: CGFloat = 1
-    @State private var pan: CGSize = .zero
-    @State private var magnifyInProgress: CGFloat = 1   // live magnify factor during a pinch (1 at rest)
-    @State private var panInProgress: CGSize = .zero    // live pan delta during a zoomed drag (.zero at rest)
-    // True once a pinch has been seen during the CURRENT card drag gesture (FIX 3). A pinch (or any
-    // live zoom > 1) must never let the simultaneous one-finger drift fire a triage at the fit->zoom
-    // transition. Reset at the start of a fresh drag (first onChanged after a release).
-    @State private var pinchedThisGesture = false
-    @State private var dragInFlight = false             // tracks "between first onChanged and onEnded" for pinch-reset timing
+    // Zoom/pan (build 42): the zoom/pan surface is now a native UIScrollView (ZoomableImageView). The
+    // scroll view publishes its live geometry here — the drawn image's frame in card space + the
+    // current zoom scale — and the marker overlay reads it to stay glued to the photo. SwiftUI no
+    // longer owns the zoom transform; the old hand-rolled scaleEffect/offset/clampPan is gone.
+    @State private var scrollTransform = ScrollTransform(imageFrameInCard: .zero, imageSize: .zero, zoomScale: 1)
+    // Bumped to COMMAND the scroll view back to fit (reset-zoom button; jump to another card). The
+    // ZoomableImageView animates to fit when this changes.
+    @State private var resetToken = 0
     @State private var commitTick = 0
     // Monotonic generation stamped at the START of every commit(_:) and in the undo branch (FIX 5).
     // Each deferred queue mutation (save/skip/discard completions, asyncAfter) captures the value at
@@ -93,6 +87,13 @@ struct ReviewView: View {
     @State private var commitGeneration = 0
     @State private var committedFeedback: SensoryFeedback = .success
     @State private var shatterImage: CGImage?     // non-nil while the discard animation plays
+    // Non-nil while a SAVE / SKIP / UNDO exit (or undo entry) animation plays (build 42). The triage
+    // exits transform a SwiftUI card; since they only ever fire at FIT — where the obscured render is
+    // pixel-identical to what the ZoomableImageView shows — we HIDE the scroll view and play the
+    // existing exit animation on a plain SwiftUI Image of this cached render. The swap is invisible.
+    // Mirrors `shatterImage` (which already drives the discard pour this way). Reset to nil when the
+    // exit completes / the next card settles at fit.
+    @State private var triageExitImage: CGImage?
     @State private var pixLevels: [CGImage] = []   // pre-rendered fine->coarse pixelated copies of the current card (CHANGE 2)
     // Cached obscured render for the focus card (FIX 4). Computing the feathered SegmentationObscurer
     // blur is expensive; calling queue.obscured(item) in the card body re-ran it on EVERY pan/zoom
@@ -125,22 +126,17 @@ struct ReviewView: View {
     private let threshold: CGFloat = 90   // tune on device
     private let fluentAfter = 6           // controls quieten once this many cards reviewed
 
-    // Zoom feel constants (build 31). Sensible defaults; device-tuned in the morning.
-    private let minZoom: CGFloat = 1      // fit
+    // Zoom feel constants (build 42). Native UIScrollView (ZoomableImageView) owns the zoom; these are
+    // handed to it. Device-tunable.
     private let maxZoom: CGFloat = 5      // deepest pinch-in (spec §2 / §7)
     private let doubleTapZoom: CGFloat = 2.5  // the zoomed level a double-tap toggles to
-    /// Effective (live) zoom = committed zoom times the in-progress pinch factor, clamped.
-    private var liveZoom: CGFloat { min(maxZoom, max(minZoom, zoom * magnifyInProgress)) }
-    /// True whenever the card is zoomed past fit (build 39). Zooming in is an INSPECT/FIX mode: the
+    /// The scroll view's current zoom scale (1 == fit), read from the published transform.
+    private var liveZoom: CGFloat { scrollTransform.zoomScale }
+    /// True whenever the card is zoomed past fit (build 39/42). Zooming in is an INSPECT/FIX mode: the
     /// four triage controls fade out + go non-interactive, the trust chip hides, and a reset-zoom
-    /// button appears top-right. A tiny epsilon avoids flicker at the exact fit boundary.
-    private var zoomed: Bool { liveZoom > minZoom + 0.001 }
-    /// Effective (live) pan = committed pan plus the in-progress drag delta. Forced to .zero at fit
-    /// so a fit-scale card is never offset.
-    private var livePan: CGSize {
-        guard liveZoom > 1 else { return .zero }
-        return CGSize(width: pan.width + panInProgress.width, height: pan.height + panInProgress.height)
-    }
+    /// button appears top-right. A tiny epsilon avoids flicker at the exact fit boundary. Driven by the
+    /// native scroll's published `zoomScale`.
+    private var zoomed: Bool { liveZoom > 1.001 }
     /// How far above the bottom safe-area inset the Discard (trash) glyph sits in DECK mode (no
     /// carousel), and where the discard pour terminates there. The control's `.padding(.bottom,)`
     /// reads this so the pour endpoint (resolved from the TrashCenterKey anchor) coincides. Device-
@@ -193,7 +189,9 @@ struct ReviewView: View {
                 )
             }
             if let item = queue.current {
-                // Hide the live card while the shatter plays, so we don't see it sitting under the burst.
+                // Hide the live card while the DISCARD shatter plays, so we don't see it sitting under
+                // the burst. Save/skip/undo exits keep the card mounted but swap the scroll view for a
+                // SwiftUI exit image (handled inside `card`).
                 if shatterImage == nil { card(for: item) }
                 // Exposé carousel (CHANGE 2): the bottom SCRUBBER. Pinned at the very bottom, it shows
                 // every item still in the tray with the current one ringed; dragging along it jumps the
@@ -347,193 +345,166 @@ struct ReviewView: View {
     private func card(for item: ReviewItem) -> some View {
         GeometryReader { geo in
             let display = geo.size
+            let imageSize = CGSize(width: item.original.width, height: item.original.height)
             // FIX 4: read the CACHED obscured render, NOT queue.obscured(item). The cache is rebuilt
-            // by refreshObscuredCache() only on item.id / blurRects change, so pan/zoom (which
-            // re-evaluate this body every frame) reuse the same image instead of re-running the
-            // feathered blur — the pan is smooth. The cached image looks identical to the live render.
+            // by refreshObscuredCache() only on item.id / blurRects change. The cached image looks
+            // identical to the live render and to what the scroll view shows at fit.
             let obscured = obscuredCache
-            // The card GROUP (obscured image + pixelation preview + every face/manual marker) is built
-            // here and gets ONE zoom/pan transform applied below, so the image and all markers stay
-            // perfectly aligned at any zoom. The triage offset/fold and the card-level tap/drag
-            // gestures wrap the transformed group; the marker gestures live INSIDE the transform so a
-            // drag on a marker adjusts it in fit-space (unscaled local space), unaffected by zoom.
+            // True while a triage exit (save/skip/undo) is mid-flight: the native scroll view is
+            // hidden and the exit is played on a plain SwiftUI Image, which the triage transforms
+            // below animate. At fit the two are pixel-identical, so the swap is invisible.
+            let exiting = triageExitImage != nil
+
+            // The card GROUP: the zoom/pan SURFACE (native scroll view OR the SwiftUI exit image +
+            // discard pixelation preview) with the marker/handle overlay on top. The triage
+            // offset/fold/exit transforms wrap the WHOLE group; they only ever have visible effect at
+            // FIT (where the exit image is shown), so they animate the SwiftUI image, not the scroll
+            // view. The marker overlay reads the published scroll transform to stay glued to the photo.
             ZStack {
-                // The RASTERISED image layers (FIX 4): the cached obscured image plus the discard
-                // pre-pixelation preview, flattened by `.drawingGroup()` into ONE GPU texture so the
-                // zoom/pan transform below just transforms that texture (smooth pan), instead of
-                // re-laying-out the image every frame. The interactive face markers are kept OUT of
-                // this group (separate overlay below) so their drag/tap gestures stay live — a
-                // `.drawingGroup()` flattens its subtree and would freeze marker interactivity.
+                // (1) ZOOM/PAN SURFACE.
                 ZStack {
-                    if let obscured {
-                        Image(decorative: obscured, scale: 1, orientation: .up)
+                    if exiting, let exitImg = triageExitImage {
+                        // Triage exit (save/skip/undo): a plain SwiftUI image of the obscured render
+                        // the transforms below animate into the folder / clock / out of Undo.
+                        Image(decorative: exitImg, scale: 1, orientation: .up)
                             .resizable().scaledToFit()
                             .frame(width: display.width, height: display.height)
+                    } else if let obscured {
+                        // Normal: the native UIScrollView-backed zoom/pan surface (build 42). Apple-
+                        // Photos pinch/pan/momentum/rubber-band, double-tap to toggle fit <-> 2.5x. It
+                        // publishes its live geometry into `scrollTransform` for the overlay below, and
+                        // resets to fit on a `resetToken` bump (reset button / new card). Single tap +
+                        // triage swipe live on the overlay layer above (so the scroll view's own
+                        // pinch/pan/double-tap stay clean).
+                        ZoomableImageView(image: obscured,
+                                          imageSize: imageSize,
+                                          maxZoom: maxZoom,
+                                          doubleTapZoom: doubleTapZoom,
+                                          transform: $scrollTransform,
+                                          resetToken: resetToken)
+                            .frame(width: display.width, height: display.height)
                     }
-                    // Discard pre-pixelation (CHANGE 2): as the card is dragged DOWN the BLOCK SIZE ramps
-                    // up FROM finer-than-standard. We pick a level across the fine -> standard window
-                    // (indices 0...discardStandardLevel = w/48 ... w/24) from the normalised drag-down
-                    // progress and cross-fade the bracketing levels, so the photo reads sharp -> fine
-                    // blocks (w/48) -> ... -> standard (w/24) by the time it reaches the discard
-                    // threshold. The whole overlay fades in over the first part of the drag (so it still
-                    // emerges from the sharp image). On release with .discard, the pour starts from the
-                    // SAME standard level at this same offset, so the hand-off is seamless. Only shows
-                    // when dragging down (drag.height > 0).
+                    // Discard pre-pixelation (CHANGE 2). Plays at FIT only (triage drag is gated to
+                    // fit), where this overlay sits exactly over the scroll view's fit image, so the
+                    // hand-off into the pour is seamless. As the card is dragged DOWN the BLOCK SIZE
+                    // ramps up across the fine -> standard window; on release with .discard the pour
+                    // continues from the same standard level at the same offset.
                     if drag.height > 0, !pixLevels.isEmpty {
                         let amount = discardPixelateAmount(dragHeight: drag.height, threshold: threshold)
                         let sel = discardDragLevel(progress: amount, stop: ReviewView.discardStandardLevel)
-                        // Lower (current) block size, fading OUT as we blend toward the next coarser one.
                         if pixLevels.indices.contains(sel.lower) {
                             Image(decorative: pixLevels[sel.lower], scale: 1, orientation: .up)
                                 .resizable().scaledToFit()
                                 .frame(width: display.width, height: display.height)
                                 .opacity(amount * (1 - sel.blend))
+                                .allowsHitTesting(false)
                         }
-                        // Upper (next coarser) block size, fading IN.
                         if pixLevels.indices.contains(sel.lower + 1) {
                             Image(decorative: pixLevels[sel.lower + 1], scale: 1, orientation: .up)
                                 .resizable().scaledToFit()
                                 .frame(width: display.width, height: display.height)
                                 .opacity(amount * sel.blend)
+                                .allowsHitTesting(false)
                         }
                     }
                 }
                 .frame(width: display.width, height: display.height)
-                .drawingGroup()
-                // face markers. Detected faces show a plain outline (toggle by tapping). MANUAL faces
-                // (the human backstop, step F) get an interactive marker: TAP the dashed ellipse to
-                // SELECT it (selection routes through the card-level handleTap), which reveals three
-                // OFF-circle handles — move (drag), resize (drag), delete (tap). Only the SELECTED
-                // marker shows handles; the rest are plain dashed ellipses. The handles consume their
-                // own drag/tap so a gesture ON a handle adjusts the ellipse rather than triaging the
-                // card. Kept as a SEPARATE (non-rasterised) overlay so the markers stay live and
-                // interactive while the image layers are GPU-composited for smooth pan (FIX 4).
-                let imageSize = CGSize(width: item.original.width, height: item.original.height)
-                ForEach(item.faces) { face in
-                    if face.source == .manual {
-                        ManualFaceMarker(
-                            face: face,
-                            imageSize: imageSize,
-                            display: display,
-                            zoom: liveZoom,
-                            isSelected: selectedManualFaceId == face.id,
-                            onSelect: {
-                                // Instant first-tap select (build 39): the marker consumes its own tap
-                                // and selects this frame, with no animation so the handle row appears at
-                                // once.
-                                var t = Transaction(); t.disablesAnimations = true
-                                withTransaction(t) { selectedManualFaceId = face.id }
-                            },
-                            onMove: { rect in queue.updateManualFace(id: face.id, rect: rect) },
-                            onRemove: {
-                                queue.removeFace(id: face.id)
-                                if selectedManualFaceId == face.id { selectedManualFaceId = nil }
-                            }
-                        )
-                    } else {
-                        let r = faceOverlayRect(faceRect: face.rect, imageSize: imageSize, in: display)
-                        RoundedRectangle(cornerRadius: 6)
-                            .stroke(face.isHidden ? Color.white.opacity(0.7) : Color.green, lineWidth: 2)
-                            .frame(width: r.width, height: r.height)
-                            .position(x: r.midX, y: r.midY)
+
+                // (2) TRIAGE TAP + SWIPE OVERLAY (build 42). A transparent layer ABOVE the scroll view
+                // that owns the single tap (handleTap: toggle a detected face / reverse-detect a missed
+                // one / deselect) AND the save/discard/skip/undo swipe — but ONLY AT FIT (`!zoomed`).
+                // When zoomed it stops hit-testing entirely, so a touch falls through to the scroll
+                // view and PANS / pinches / double-taps natively (triage suspended). The marker/handle
+                // overlay sits ABOVE this, so a touch on a manual ellipse or a handle is consumed THERE
+                // first; an empty-space / detected-marker tap falls through to handleTap here.
+                if !exiting {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .allowsHitTesting(!zoomed)
+                        .onTapGesture { location in
+                            handleTap(location, imageSize: imageSize, display: display)
+                        }
+                        .gesture(triageDragGesture())
+
+                    // (3) MARKER / HANDLE OVERLAY. Detected faces show a plain (non-interactive) outline
+                    // — taps on them fall through to handleTap below. MANUAL faces get an interactive
+                    // dashed ellipse (its own first-tap select) + the 3-handle row (own drag/tap). Both
+                    // position via the PUBLISHED scroll transform (`cardRect`), so they track the photo
+                    // at any zoom/pan; the stroke + handles are constant on-screen size (un-scaled
+                    // overlay). Hidden while a triage exit plays (the transforms animate the image alone).
+                    ForEach(item.faces) { face in
+                        if face.source == .manual {
+                            ManualFaceMarker(
+                                face: face,
+                                transform: scrollTransform,
+                                viewport: display,
+                                isSelected: selectedManualFaceId == face.id,
+                                onSelect: {
+                                    var t = Transaction(); t.disablesAnimations = true
+                                    withTransaction(t) { selectedManualFaceId = face.id }
+                                },
+                                onMove: { rect in queue.updateManualFace(id: face.id, rect: rect) },
+                                onRemove: {
+                                    queue.removeFace(id: face.id)
+                                    if selectedManualFaceId == face.id { selectedManualFaceId = nil }
+                                }
+                            )
+                        } else {
+                            let r = cardRect(fromImageRect: face.rect, transform: scrollTransform)
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(face.isHidden ? Color.white.opacity(0.7) : Color.green,
+                                        lineWidth: 2)
+                                .frame(width: r.width, height: r.height)
+                                .position(x: r.midX, y: r.midY)
+                                .allowsHitTesting(false)
+                        }
                     }
                 }
             }
-            // ONE zoom/pan transform on the whole card group (build 31). Scale about centre first,
-            // then offset — `fitPoint(fromCardPoint:)` inverts exactly this order. The marker gestures
-            // are INSIDE this, so they report fit-space (unscaled-local) translations and need no
-            // per-zoom division. The card-level tap/drag attached below are OUTSIDE it, so they report
-            // outer-card-space points that `handleTap`/the pan gesture invert through `fitPoint`.
-            .scaleEffect(liveZoom, anchor: .center)
-            .offset(livePan)
-            .contentShape(Rectangle())
-            // Save fold (CHANGE 1): a colourless SINGLE-VALUE fold (NO 3D rotation, NO swivel, NO
-            // colour), DRIVEN LIVE by a leftward drag and ANIMATED to 1 on commit. As the card is
-            // pulled left, `saveFold` ramps 0 -> 1 (see saveDragFold) and the card creases on both
-            // axes — height leading slightly ahead of width so it reads as a fold/crease, not a
-            // uniform shrink. On release with .save the same value animates from its live state to 1
-            // while travelling into the folder (no snap, no restart). A leftward drag that does not
-            // commit springs `saveFold` back to 0. No effect at fold == 0 (rest / every other
-            // action). The .rotationEffect below applies only for RIGHTWARD drag, so the save
-            // direction never swivels.
+            // The TRIAGE transforms wrap the whole group. They are identity at rest and during a pan
+            // (zoomed); they only animate during a triage drag/exit, all of which happen at fit on the
+            // shown SwiftUI image. Save fold, discard drag-shrink, drag offset, exit/entry scale +
+            // offset, fade, and the rightward tilt — all preserved exactly from build 41.
             .scaleEffect(x: 1 - saveFold * 0.9,
-                         y: 1 - min(1, saveFold * 1.35) * 0.9,   // height creases a touch ahead of width
+                         y: 1 - min(1, saveFold * 1.35) * 0.9,
                          anchor: .center)
-            // Discard drag-shrink (FIX 2): the discard mirror of the save fold above. As the card is
-            // dragged DOWN it shrinks PROGRESSIVELY (tied to the same down-drag amount the pixelation
-            // uses), so by the time the user releases past the discard threshold the card is already
-            // partly shrunk. DiscardShatter is then handed this exact scale and CONTINUES the shrink
-            // from it into the trash — so the deep shrink reads the same whether the user TAPPED (full
-            // shrink from centre) or DRAGGED (pre-shrunk here, then continued). Identity (1) at rest or
-            // on any non-downward drag.
             .scaleEffect(discardDragShrink(dragHeight: drag.height, threshold: threshold), anchor: .center)
             .offset(x: drag.width + exitOffset.width + entryOffset.width,
                     y: drag.height + exitOffset.height + entryOffset.height)
             .scaleEffect(exitScale)
-            // Undo entry (FIX 3): a restored card STARTS small (entryScale ~0.1) and offset at the Undo
-            // glyph, then springs to full scale + centre (entryScale -> 1, entryOffset -> .zero) — the
-            // mirror of save folding INTO the folder. Identity (1) for every non-undo card.
             .scaleEffect(entryScale, anchor: .center)
             .opacity(exitOpacity)
             .rotationEffect(.degrees(drag.width < 0 ? 0 : Double(drag.width / 20)))
-            // Double-tap toggles fit <-> zoom centred on the tap (declared with higher count so it
-            // wins over the single tap). Single tap routes to handleTap (toggle marker / reverse
-            // detect). Both report points in the card's OUTER space; double-tap centring inverts
-            // through `fitPoint`.
-            .onTapGesture(count: 2) { location in
-                toggleDoubleTapZoom(at: location, display: display)
+            .onAppear {
+                cardSize = display
+                renderPixPreview(for: item)
+                refreshObscuredCache(for: item)
+                // Seed the transform to fit so the overlay is placed correctly before the scroll view
+                // first publishes (the scroll view then overwrites it with the live value).
+                if scrollTransform.imageFrameInCard == .zero {
+                    scrollTransform = ScrollTransform.fitted(imageSize: imageSize, in: display)
+                }
             }
-            .onTapGesture { location in
-                handleTap(location, imageSize: CGSize(width: item.original.width, height: item.original.height),
-                          display: display)
-            }
-            // Gesture arbitration (build 31). Magnify ALWAYS zooms; a card drag triages at fit but
-            // PANS when zoomed (triage suspended) — composed as a SimultaneousGesture so a pinch and a
-            // two-finger pan don't fight. Manual-ellipse markers attach their OWN drag inside the zoom
-            // transform, so a drag that lands on a marker is consumed there (the marker wins on a hit)
-            // and never reaches this card-level gesture. The drag below only fires when the touch
-            // misses every marker.
-            .gesture(
-                SimultaneousGesture(
-                    magnifyGesture(),
-                    cardDragGesture(imageSize: CGSize(width: item.original.width, height: item.original.height),
-                                    display: display)
-                )
-            )
-            .onAppear { cardSize = display; renderPixPreview(for: item); refreshObscuredCache(for: item) }
             .onChange(of: display) { _, newValue in cardSize = newValue }
-            // Rebuild the cached obscured render whenever the item's blur set changes (FIX 4): a toggle,
-            // a manual add, a manual move/resize, or a remove all change `blurRects`, which is exactly
-            // what feeds the SegmentationObscurer. Pan/zoom touch none of these, so the cache survives.
             .onChange(of: item.blurRects) { _, _ in refreshObscuredCache(for: item) }
-            // Re-render the pixelated discard preview whenever the front item changes, so the
-            // drag-down preview and the seamless pour always use the current card's pixels (CHANGE 3).
-            // Also reset zoom/pan so each new card starts at fit (a leftover zoom would hide the next
-            // photo's framing and re-suspend triage) (build 31).
+            // A new front item (commit completion OR scrubber jump): re-render the pixel preview, rebuild
+            // the obscured cache, RESET THE SCROLL TO FIT (resetToken bump), and clear any leftover
+            // triage transform so a mid-animation drag/fold/exit can't bleed onto the next card.
+            //
+            // CRITICAL (FIX 3): `queue.undo()` ALSO changes `item.id`. It MUST NOT clobber the undo's
+            // entry transform — so while an undo entry is in flight we reset everything EXCEPT the entry
+            // transform; the undo branch animates entryOffset/entryScale to identity itself.
             .onChange(of: item.id) { _, _ in
                 renderPixPreview(for: item)
-                refreshObscuredCache(for: item)   // rebuild the cache for the new card (FIX 4)
-                // Reset the FULL transform set, with animation disabled, so a card reached by ANY
-                // path starts clean (FIX 1). The scrubber (UpcomingStrip.onScrub -> queue.jumpTo)
-                // changes the current card WITHOUT going through commit's completion resets, so a
-                // mid-animation drag / fold / exit could otherwise bleed onto the scrubbed-to card
-                // (folded / tilted / pre-pixelated). Resetting zoom/pan here too keeps a leftover
-                // zoom from hiding the next photo's framing and re-suspending triage (build 31).
-                //
-                // CRITICAL (FIX 3): `queue.undo()` ALSO changes `item.id`, which fires this handler.
-                // It MUST NOT clobber the undo's entry transform (entryOffset/entryScale), or the
-                // restored card snaps to centre and the grow-out never plays. So while an undo entry
-                // is in flight (`undoInFlight`) we reset everything EXCEPT the entry transform; the
-                // undo branch owns entryOffset/entryScale and animates them to identity itself. Every
-                // other path resets the entry transform too, so a normal card is never left scaled or
-                // offset.
+                refreshObscuredCache(for: item)
+                resetToken += 1   // tell the scroll view to return to fit for the new card (build 42)
                 var t = Transaction(); t.disablesAnimations = true
                 withTransaction(t) {
-                    zoom = 1; pan = .zero; magnifyInProgress = 1; panInProgress = .zero
+                    scrollTransform = ScrollTransform.fitted(imageSize: imageSize, in: display)
                     drag = .zero; saveFold = 0
                     exitOffset = .zero; exitScale = 1; exitOpacity = 1
                     if !undoInFlight { entryOffset = .zero; entryScale = 1 }
-                    selectedManualFaceId = nil   // a new card starts with nothing selected (build 35)
+                    selectedManualFaceId = nil
                 }
             }
         }
@@ -665,127 +636,31 @@ struct ReviewView: View {
 
     // MARK: gestures
 
-    /// Pinch -> zoom. The live factor multiplies the committed `zoom` (via `liveZoom`) so the card
-    /// scales under the finger; on release the product is clamped into `minZoom...maxZoom` and
-    /// committed. When the result lands back at fit (~1) the pan snaps to .zero so a fit card is never
-    /// offset.
-    private func magnifyGesture() -> some Gesture {
-        MagnificationGesture()
-            .onChanged { value in
-                magnifyInProgress = value
-                // Mark this drag gesture as pinch-contaminated so its simultaneous one-finger drift
-                // can't fire a triage at the fit->zoom transition (FIX 3).
-                pinchedThisGesture = true
-            }
-            .onEnded { _ in
-                zoom = min(maxZoom, max(minZoom, zoom * magnifyInProgress))
-                magnifyInProgress = 1
-                if zoom <= minZoom + 0.001 {
-                    zoom = minZoom
-                    withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) { pan = .zero }
-                } else {
-                    // Re-clamp the committed pan to the NEW zoom's half-range (FIX 2): pinching OUT
-                    // shrinks the pannable overhang, so a pan that was valid at the deeper zoom could
-                    // now sit past the photo's edge. Tether it back with a gentle spring.
-                    let clamped = clampPan(pan, zoom: zoom, contentSize: cardSize, viewportSize: cardSize)
-                    if clamped != pan {
-                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) { pan = clamped }
-                    }
-                }
-            }
-    }
-
-    /// The card-level drag. At fit (zoom == 1) it TRIAGES exactly as before (save/discard/skip/undo
-    /// via `swipeAction`, driving the live save fold). When zoomed in it PANS the card instead and
-    /// triage is suspended — the user pinches back to fit to triage. Pan accumulates live in
-    /// `panInProgress` (raw screen-space translation, which is correct for an offset on the
-    /// already-scaled group) and is folded into `pan` on release.
-    private func cardDragGesture(imageSize: CGSize, display: CGSize) -> some Gesture {
+    /// The triage swipe (save/discard/skip/undo). It lives on a transparent overlay ABOVE the scroll
+    /// view that is hit-testable ONLY AT FIT (`!zoomed`); when zoomed the overlay stops taking touches
+    /// so the gesture falls through to the scroll view and PANS instead (zoom/pan is the scroll view's
+    /// job now — build 42). At fit it behaves exactly as build 41: it drives the live save fold off a
+    /// leftward drag and commits an action on release once the threshold is crossed. There is no longer
+    /// any pinch contamination to guard — pinch never reaches this layer.
+    private func triageDragGesture() -> some Gesture {
         DragGesture()
             .onChanged { value in
-                // Start of a fresh drag (first onChanged after a release): clear the pinch flag so a
-                // genuine fit-scale swipe still triages (FIX 3).
-                if !dragInFlight {
-                    dragInFlight = true
-                    pinchedThisGesture = false
-                }
-                if liveZoom > 1 {
-                    // Zoomed: pan, do not triage. Keep drag/saveFold at rest so no triage cue arms.
-                    // CLAMP the live pan so the photo stays tethered (FIX 2): compute the would-be
-                    // combined offset, clamp it to the photo's pannable half-range, then back out the
-                    // live delta. The card fills its GeometryReader, so contentSize == viewportSize ==
-                    // display; the clamp pins each axis whose scaled content is no larger than the view.
-                    let wanted = CGSize(width: pan.width + value.translation.width,
-                                        height: pan.height + value.translation.height)
-                    let clamped = clampPan(wanted, zoom: liveZoom, contentSize: display, viewportSize: display)
-                    panInProgress = CGSize(width: clamped.width - pan.width,
-                                           height: clamped.height - pan.height)
-                } else {
-                    drag = value.translation
-                    // Drive the save fold LIVE off a leftward drag (CHANGE 1). Rightward/zero -> 0.
-                    saveFold = saveDragFold(dragWidth: value.translation.width, threshold: threshold)
-                }
+                drag = value.translation
+                // Drive the save fold LIVE off a leftward drag (CHANGE 1). Rightward/zero -> 0.
+                saveFold = saveDragFold(dragWidth: value.translation.width, threshold: threshold)
             }
             .onEnded { value in
-                dragInFlight = false
-                // A pinch must never fire a triage (FIX 3): treat the gesture as pan / no-triage if we
-                // are zoomed in OR a pinch contaminated this gesture (a one-finger drift at the
-                // fit->zoom transition could otherwise hit onEnded with liveZoom still ~1 and commit an
-                // accidental discard/save). A genuine fit-scale swipe (no pinch) still triages.
-                if liveZoom > 1 || pinchedThisGesture {
-                    // Only fold the drag into committed pan while actually zoomed; at fit, livePan
-                    // masks pan to .zero anyway, so leave pan untouched and just clear the live delta.
-                    if liveZoom > 1 {
-                        // Commit the panned offset, CLAMPED so the zoomed photo stays tethered to its
-                        // own edges (FIX 2) — same half-range clamp as the live onChanged above.
-                        let committed = CGSize(width: pan.width + value.translation.width,
-                                               height: pan.height + value.translation.height)
-                        pan = clampPan(committed, zoom: liveZoom, contentSize: display, viewportSize: display)
-                    }
-                    panInProgress = .zero
-                    pinchedThisGesture = false
-                    // Spring any partial drag/fold back to rest so the contaminated gesture leaves no
-                    // residual triage cue.
-                    withAnimation(.spring()) { drag = .zero; saveFold = 0 }
-                } else {
-                    let action = swipeAction(translation: value.translation, threshold: threshold)
-                    commit(action)
-                }
+                let action = swipeAction(translation: value.translation, threshold: threshold)
+                commit(action)
             }
     }
 
-    /// Double-tap toggles fit <-> a zoomed level (`doubleTapZoom`) centred on the tap point. When
-    /// zooming IN, choose `pan` so the tapped fit-space point ends up at the card centre (so the user
-    /// sees what they aimed at); when zooming OUT, reset to fit. The tap arrives in outer-card space,
-    /// so invert through `fitPoint` at the CURRENT transform to find what was tapped.
-    private func toggleDoubleTapZoom(at location: CGPoint, display: CGSize) {
-        if zoom > minZoom + 0.001 {
-            withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { zoom = minZoom; pan = .zero }
-            return
-        }
-        // Fit-space point under the finger (current transform is identity here, but invert for safety).
-        let fit = fitPoint(fromCardPoint: location, zoom: liveZoom, pan: livePan, displaySize: display)
-        let centre = CGPoint(x: display.width / 2, y: display.height / 2)
-        // For `.scaleEffect(z, anchor: .center).offset(pan)`, the fit point `fit` lands at
-        // centre + z*(fit - centre) + pan. To put it at `centre`, pan = -z*(fit - centre).
-        let target = CGSize(width: -doubleTapZoom * (fit.x - centre.x),
-                            height: -doubleTapZoom * (fit.y - centre.y))
-        // Tether the centring pan to the photo's bounds (FIX 2) so a double-tap near an edge can't
-        // strand the photo off its own edge into black.
-        let clamped = clampPan(target, zoom: doubleTapZoom, contentSize: display, viewportSize: display)
-        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-            zoom = doubleTapZoom
-            pan = clamped
-        }
-    }
-
-    /// Reset-zoom (build 39): animate the card back to fit-centre and clear any in-progress
-    /// pinch/pan accumulators, so the four triage controls fade back in and the trust chip returns.
-    /// Same fit target a double-tap-out uses; driven by the top-right reset button.
+    /// Reset-zoom (build 42): command the native scroll view back to fit (it animates with
+    /// `setZoomScale(1, animated: true)`). A `resetToken` bump is the SwiftUI -> scroll-view channel.
+    /// Once the scroll publishes `zoomScale == 1`, the triage controls fade back in and the trust chip
+    /// returns. Driven by the top-right reset button.
     private func resetZoom() {
-        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-            zoom = 1; pan = .zero; magnifyInProgress = 1; panInProgress = .zero
-        }
+        resetToken += 1
     }
 
     private func commit(_ action: SwipeAction) {
@@ -799,15 +674,13 @@ struct ReviewView: View {
         commitGeneration += 1
         let generation = commitGeneration
 
-        // Exits must start from fit (FIX 4): the directional control buttons are tappable while
-        // zoomed/panned, so an exit could otherwise play from a zoomed origin (wrong travel vector /
-        // snap-back). Snap to fit-centre WITHOUT animation before staging any exit.
+        // Exits must start from fit (build 42): the triage swipe is gated to fit and the directional
+        // buttons are disabled while zoomed, so a commit already originates at fit — but command the
+        // scroll view back to fit anyway (belt-and-braces) before staging any exit, so the exit image
+        // always renders at fit where it is pixel-identical to the scroll view.
         switch action {
         case .save, .discard, .skip:
-            if zoom > minZoom {
-                var t = Transaction(); t.disablesAnimations = true
-                withTransaction(t) { zoom = 1; pan = .zero; magnifyInProgress = 1; panInProgress = .zero }
-            }
+            if zoomed { resetToken += 1 }
         case .undo, .none:
             break
         }
@@ -815,6 +688,10 @@ struct ReviewView: View {
         switch action {
         case .save:
             fireCommit(.impact(flexibility: .rigid))   // crisp single tap
+            // Hide the scroll view and play the fold on a SwiftUI image of the obscured render (build
+            // 42): the save fold is a SwiftUI transform, so it animates the exit image. At fit the
+            // image equals the scroll view, so the swap is invisible.
+            triageExitImage = obscuredCache ?? queue.current.flatMap { queue.obscured($0) }
             // Drag-driven FOLD (CHANGE 1): no swivel, no positional jump, no restart. `saveFold`
             // already holds the live fold value reached during the leftward drag. Hand the current
             // visual offset to exitOffset and zero drag (rotation source -> 0) WITHOUT animation, so
@@ -834,7 +711,9 @@ struct ReviewView: View {
                     let ok = await queue.save()
                     guard generation == commitGeneration else { return }
                     var reset = Transaction(); reset.disablesAnimations = true
-                    withTransaction(reset) { saveFold = 0; exitOffset = .zero; entryOffset = .zero; entryScale = 1; drag = .zero }
+                    // Clear the exit image so the scroll view returns (showing the NEXT card on success,
+                    // or the SAME sharp card on failure — both at fit, build 42).
+                    withTransaction(reset) { saveFold = 0; exitOffset = .zero; entryOffset = .zero; entryScale = 1; drag = .zero; triageExitImage = nil }
                     if ok {
                         reviewedCount += 1
                         folderBump = true
@@ -875,6 +754,9 @@ struct ReviewView: View {
             // the folder and discard pouring into the trash — not "lift to the back". queue.skip()
             // sends it to the back of the queue, and the Skip control bumps on arrival. Deferred
             // mutation: the queue changes only at completion.
+            // Hide the scroll view and play the absorb on a SwiftUI image of the obscured render
+            // (build 42); the swap is invisible at fit.
+            triageExitImage = obscuredCache ?? queue.current.flatMap { queue.obscured($0) }
             let target = skipTravel()
             // Runs for the shared action total so Skip paces with the other three (FIX 3).
             withAnimation(.easeIn(duration: ReviewActionTiming.total)) {
@@ -886,7 +768,8 @@ struct ReviewView: View {
                 queue.skip()
                 reviewedCount += 1
                 var reset = Transaction(); reset.disablesAnimations = true
-                withTransaction(reset) { exitOffset = .zero; exitScale = 1; exitOpacity = 1; entryOffset = .zero; entryScale = 1; drag = .zero; saveFold = 0 }
+                // Clear the exit image so the scroll view returns showing the new front card at fit.
+                withTransaction(reset) { exitOffset = .zero; exitScale = 1; exitOpacity = 1; entryOffset = .zero; entryScale = 1; drag = .zero; saveFold = 0; triageExitImage = nil }
                 skipBump = true
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { skipBump = false }
             }
@@ -907,12 +790,18 @@ struct ReviewView: View {
             undoInFlight = true
             Task { @MainActor in
                 await queue.undo()                       // restores the previous item as current (changes item.id)
+                // Play the grow-in on a SwiftUI image of the RESTORED card's obscured render (build 42):
+                // the restored card grows OUT of the Undo glyph, so the scroll view is hidden and the
+                // exit image carries the entry transform. Rendered AFTER queue.undo() so it is the
+                // restored item, not the one that was current before. Cleared when the grow-in settles.
+                let restored = queue.current.flatMap { queue.obscured($0) }
                 // Start the restored card SMALL and offset AT the Undo glyph (mirror of the save fold
                 // origin), no animation. The id-change reset that this undo just triggered skips the
                 // entry transform because undoInFlight is set.
                 let origin = undoTravel()
                 var snap = Transaction(); snap.disablesAnimations = true
                 withTransaction(snap) {
+                    triageExitImage = restored
                     entryOffset = origin
                     entryScale = 0.1                     // grows from a small packet at the glyph
                     drag = .zero
@@ -928,6 +817,7 @@ struct ReviewView: View {
                         entryOffset = .zero; entryScale = 1; saveFold = 0   // grow to full scale + centre; clear any partial fold
                     } completion: {
                         undoInFlight = false
+                        triageExitImage = nil   // restore the scroll view now the grow-in has settled
                     }
                 }
                 undoBump = true
@@ -982,23 +872,19 @@ struct ReviewView: View {
     }
 
     private func handleTap(_ location: CGPoint, imageSize: CGSize, display: CGSize) {
-        // The tap arrives in the card's OUTER space; invert the zoom/pan transform first so marker
-        // hit-testing and the image mapping run in fit-space exactly as at zoom 1 (build 31). At fit
-        // this is the identity, so behaviour is unchanged when not zoomed.
-        let fit = fitPoint(fromCardPoint: location, zoom: liveZoom, pan: livePan, displaySize: display)
-        // Tap routing (build 35, refined build 39). Cases in priority order:
-        //  - tap a DETECTED marker -> toggle its hide/show (unchanged).
-        //  - tap a MANUAL ellipse -> SELECT it. For an UNSELECTED ellipse this now happens at the
-        //    MARKER (it consumes its own tap for instant first-tap select), so this branch is a safety
-        //    net: a tap that still reaches here inside a manual face SELECTS it and never adds a new
-        //    face. (A tap inside the ALREADY-selected ellipse — whose hit area is removed — also lands
-        //    here and harmlessly re-selects, rather than reverse-detecting a new face underneath it.)
-        //  - tap EMPTY space -> if a manual ellipse is currently selected, DESELECT it (clear the id,
-        //    do NOT add a new ellipse); otherwise reverse-detect a missed face and add a manual ellipse
-        //    (step F). So "tap away" always deselects first; a second tap then adds.
+        // The tap arrives in the card's coordinate space (the scroll view fills the card). Map it
+        // straight to IMAGE pixels through the published scroll transform — the inverse of how markers
+        // are placed (build 42). At fit or any zoom/pan, this lands on the pixel under the finger.
+        let p = imagePoint(fromCardPoint: location, transform: scrollTransform)
+        // Tap routing (build 35, refined 39/42). Cases in priority order:
+        //  - tap a DETECTED marker -> toggle its hide/show.
+        //  - tap a MANUAL ellipse -> SELECT it (the marker also consumes its own tap for instant
+        //    first-tap select; this is the safety net).
+        //  - tap EMPTY space -> deselect first if something is selected; otherwise reverse-detect a
+        //    missed face and add a manual ellipse.
+        // Hit-test in IMAGE pixels (the tap is already there), topmost face wins.
         let faces = queue.current?.faces ?? []
-        if let idx = faceIndex(atDisplayPoint: fit, imageSize: imageSize, displaySize: display,
-                               faces: faces) {
+        if let idx = faces.indices.reversed().first(where: { faces[$0].rect.contains(p) }) {
             if faces[idx].source == .manual {
                 selectedManualFaceId = faces[idx].id       // select / re-select, reveal handles
             } else {
@@ -1012,7 +898,6 @@ struct ReviewView: View {
             return
         }
         // Nothing selected: only treat taps inside the drawn photo as add-a-face; ignore letterbox margins.
-        let p = imagePoint(fromDisplayPoint: fit, imageSize: imageSize, displaySize: display)
         guard p.x >= 0, p.y >= 0, p.x <= imageSize.width, p.y <= imageSize.height else { return }
         queue.addManualFace(atImagePoint: p)
     }
@@ -1039,57 +924,53 @@ private extension CGRect {
 ///  - DELETE: tap to remove the ellipse.
 /// `manualHandleRow` (pure, unit-tested) places the three below the rect and clamps the row on screen.
 ///
-/// Geometry: the marker renders in FIT-space (from `faceOverlayRect`, inside the card's zoom/pan
-/// transform). Drag translations arrive in SCREEN-space points (a `scaleEffect` on the parent does NOT
-/// rescale a child gesture's `translation`), so they are divided by `zoom` to convert to fit-space
-/// before being applied — a finger drag of N points then moves/resizes by N screen-points at any zoom
-/// (build 31/35). On commit the resulting fit-space rect is converted back to IMAGE coords via
-/// `imageRect` and pushed up through `onMove` so the obscured render and the saved blur stay in sync.
+/// Geometry (build 42): the marker renders in CARD space (a plain SwiftUI overlay drawn at 1:1 screen
+/// scale, ON TOP of the native scroll view — NOT inside any scaleEffect). The ellipse's bounding rect
+/// is the face rect projected through the published `ScrollTransform` (`cardRect`), so it tracks the
+/// photo at any zoom/pan. Because the overlay is NOT scaled, the dashed STROKE weight and the handle
+/// BUTTONS are already a constant on-screen size at every zoom (the "counter-scale by 1/zoomScale"
+/// requirement, realised by drawing un-scaled) — the device complaint that handles ballooned at 3x came
+/// from the old marker living inside `.scaleEffect(zoom)`. Drag translations also arrive in screen/card
+/// points, so they apply directly to the card-space rect; on commit the result is converted back to
+/// IMAGE coords via `imageRect(fromCardRect:)` (which divides by the effective scale) and pushed up
+/// through `onMove`, so the obscured render and the saved blur stay in sync.
 private struct ManualFaceMarker: View {
     let face: ReviewFace
-    let imageSize: CGSize
-    let display: CGSize
-    let zoom: CGFloat
+    let transform: ScrollTransform
+    let viewport: CGSize
     let isSelected: Bool
     let onSelect: () -> Void
     let onMove: (CGRect) -> Void
     let onRemove: () -> Void
 
-    /// Live drag translations (SCREEN-space points) applied on TOP of the face's current rect, so the
-    /// marker tracks the finger smoothly without re-reading the model mid-gesture. Divided by `zoom`
-    /// in `displayRect` to convert to fit-space.
+    /// Live drag translations (card/screen points) applied on TOP of the projected rect, so the marker
+    /// tracks the finger without re-reading the model mid-gesture. Applied directly (no /zoom): the
+    /// overlay is un-scaled, so a finger drag of N points moves the rect N card-points at any zoom.
     @State private var moveBy: CGSize = .zero
     @State private var resizeBy: CGSize = .zero
 
-    // Handle sizing / placement — all device-tunable (build 39: row layout below the ellipse).
+    // Handle sizing / placement — all device-tunable, constant SCREEN points at any zoom.
     private static let handleSize: CGFloat = 32     // tap target for each handle button
     private static let handleRowGap: CGFloat = 10   // gap BETWEEN adjacent handles in the row
     private static let handleBottomGap: CGFloat = 10 // gap from the ellipse's bottom edge to the row's NEAR edge
-    private static let minSide: CGFloat = 24        // floor so the ellipse can't be dragged to nothing
+    private static let minSide: CGFloat = 24        // floor (card points) so the ellipse can't shrink to nothing
 
-    /// The marker's current fit-space rect = the model rect mapped to fit-space, plus the live drag
-    /// deltas converted from screen-space to fit-space (divided by `zoom`).
-    private var displayRect: CGRect {
-        let base = faceOverlayRect(faceRect: face.rect, imageSize: imageSize, in: display)
-        let z = max(zoom, 0.001)
-        let mv = CGSize(width: moveBy.width / z, height: moveBy.height / z)
-        let rs = CGSize(width: resizeBy.width / z, height: resizeBy.height / z)
-        let w = max(Self.minSide, base.width + rs.width)
-        let h = max(Self.minSide, base.height + rs.height)
-        return CGRect(x: base.minX + mv.width, y: base.minY + mv.height, width: w, height: h)
+    /// The marker's current CARD-space rect = the model rect projected through the scroll transform,
+    /// plus the live drag deltas (applied directly — card space already folds in zoom).
+    private var cardSpaceRect: CGRect {
+        let base = cardRect(fromImageRect: face.rect, transform: transform)
+        let w = max(Self.minSide, base.width + resizeBy.width)
+        let h = max(Self.minSide, base.height + resizeBy.height)
+        return CGRect(x: base.minX + moveBy.width, y: base.minY + moveBy.height, width: w, height: h)
     }
 
     var body: some View {
-        let r = displayRect
+        let r = cardSpaceRect
         // The dashed ellipse body: a visual stroke PLUS its own transparent tap target over the
-        // ellipse's bounding rect. The tap target carries `.onTapGesture { onSelect() }`, so a tap
-        // inside the ellipse is consumed HERE and selects on the FIRST tap (build 39) — it no longer
-        // falls through to the card-level recognisers, which deferred the select by a tap
-        // disambiguation beat. A selected ellipse reads slightly brighter.
+        // ellipse's bounding rect. The tap target consumes the tap so a manual face selects on the
+        // FIRST tap. The stroke weight is a fixed screen-point width (constant at any zoom because the
+        // overlay is un-scaled — build 42).
         let ellipse = ZStack {
-            // Transparent hit area: fills the bounding rect so a tap anywhere on the ellipse selects.
-            // Skipped while selected — the card-level handleTap then owns deselect / tap-away, and the
-            // handles (on top) own their own gestures.
             if !isSelected {
                 Rectangle()
                     .fill(Color.white.opacity(0.001))
@@ -1109,39 +990,33 @@ private struct ManualFaceMarker: View {
         ZStack {
             ellipse
             if isSelected {
-                // Three handles in a ROW directly BELOW the ellipse (build 39). No entrance
-                // animation/transition: the row renders the same frame selection flips, so the handles
-                // appear instantly with the selection.
+                // Three handles in a ROW directly BELOW the ellipse, constant screen size at any zoom.
                 let centres = manualHandleRow(rect: r,
                                               handleSize: Self.handleSize,
                                               gap: Self.handleRowGap,
                                               bottomGap: Self.handleBottomGap,
-                                              viewport: display)
-                // MOVE (left): drag the ellipse centre. Translation /zoom -> fit-space (build 35).
+                                              viewport: viewport)
                 handle("arrow.up.and.down.and.arrow.left.and.right", at: centres.move)
                     .gesture(
                         DragGesture()
                             .onChanged { moveBy = $0.translation }
                             .onEnded { _ in commit() }
                     )
-                // RESIZE (centre): drag to resize.
                 handle("arrow.up.left.and.arrow.down.right", at: centres.resize)
                     .gesture(
                         DragGesture()
                             .onChanged { resizeBy = $0.translation }
                             .onEnded { _ in commit() }
                     )
-                // DELETE (right): tap to remove.
                 handle("trash", at: centres.delete)
                     .onTapGesture { onRemove() }
             }
         }
-        // No implicit animation on the selection toggle, so the handle row has NO entrance delay
-        // (build 39): the handles appear the same frame the ellipse becomes selected.
+        // No implicit animation on the selection toggle, so the handle row has NO entrance delay.
         .animation(nil, value: isSelected)
     }
 
-    /// One small coral circular handle button with an SF Symbol, positioned at `centre` (fit-space).
+    /// One small coral circular handle button with an SF Symbol, positioned at `centre` (card space).
     private func handle(_ symbol: String, at centre: CGPoint) -> some View {
         Circle()
             .fill(Color.brandAccent)
@@ -1152,9 +1027,9 @@ private struct ManualFaceMarker: View {
             .position(x: centre.x, y: centre.y)
     }
 
-    /// Convert the live display rect back to image coords, push it up, and zero the live deltas.
+    /// Convert the live card-space rect back to image coords, push it up, and zero the live deltas.
     private func commit() {
-        let imgRect = imageRect(fromDisplayRect: displayRect, imageSize: imageSize, displaySize: display)
+        let imgRect = imageRect(fromCardRect: cardSpaceRect, transform: transform)
         onMove(imgRect)
         moveBy = .zero
         resizeBy = .zero
