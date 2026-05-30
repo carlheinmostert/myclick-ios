@@ -145,35 +145,60 @@ final class ReviewGeometryTests: XCTestCase {
         XCTAssertEqual(back.y, fitIn.y, accuracy: 0.001)
     }
 
-    // MARK: - manualHandleCenters(rect:outset:) — off-circle handle placement (build 35)
+    // MARK: - manualHandleRow(rect:handleSize:gap:bottomGap:viewport:) — handle ROW below the ellipse (build 39)
 
-    func test_manualHandleCenters_placedOffTheRectPerimeter() {
-        // 100x60 rect at origin (40,40); outset 22 (e.g. 32/2 + 8 -> handle near edge clears the edge).
-        let rect = CGRect(x: 40, y: 40, width: 100, height: 60)
-        let outset: CGFloat = 22
-        let c = manualHandleCenters(rect: rect, outset: outset)
-        // Move: top-centre, lifted `outset` above the top edge.
-        XCTAssertEqual(c.move.x, rect.midX, accuracy: 0.001)
-        XCTAssertEqual(c.move.y, rect.minY - outset, accuracy: 0.001)
-        // Delete: top-trailing corner, pushed out by `outset` on both axes.
-        XCTAssertEqual(c.delete.x, rect.maxX + outset, accuracy: 0.001)
-        XCTAssertEqual(c.delete.y, rect.minY - outset, accuracy: 0.001)
-        // Resize: bottom-trailing corner, pushed out by `outset` on both axes.
-        XCTAssertEqual(c.resize.x, rect.maxX + outset, accuracy: 0.001)
-        XCTAssertEqual(c.resize.y, rect.maxY + outset, accuracy: 0.001)
+    func test_manualHandleRow_centredRowBelowTheEllipse() {
+        // 100x60 ellipse centred in a roomy viewport, handle 32, gap 10, bottomGap 10.
+        // step = 32 + 10 = 42; rowY = maxY(100) + bottomGap(10) + half(16) = 126.
+        let rect = CGRect(x: 150, y: 40, width: 100, height: 60)   // midX 200, maxY 100
+        let c = manualHandleRow(rect: rect, handleSize: 32, gap: 10, bottomGap: 10,
+                                viewport: CGSize(width: 400, height: 800))
+        // All three share the same y, directly below the ellipse.
+        XCTAssertEqual(c.move.y, 126, accuracy: 0.001)
+        XCTAssertEqual(c.resize.y, 126, accuracy: 0.001)
+        XCTAssertEqual(c.delete.y, 126, accuracy: 0.001)
+        XCTAssertGreaterThan(c.move.y, rect.maxY, "row sits BELOW the ellipse by default")
+        // Left -> right: MOVE, RESIZE, DELETE, evenly spaced by `step` and centred on midX.
+        XCTAssertEqual(c.resize.x, rect.midX, accuracy: 0.001)        // centre handle on the ellipse centre
+        XCTAssertEqual(c.move.x, rect.midX - 42, accuracy: 0.001)
+        XCTAssertEqual(c.delete.x, rect.midX + 42, accuracy: 0.001)
+        XCTAssertLessThan(c.move.x, c.resize.x)
+        XCTAssertLessThan(c.resize.x, c.delete.x)
     }
 
-    func test_manualHandleCenters_noneOverlapTheEllipse() {
-        // With a positive outset, every handle centre sits OUTSIDE the rect (so the handle never covers
-        // the dashed circle). Move is above the top edge; delete/resize are past the trailing edge.
-        let rect = CGRect(x: 0, y: 0, width: 80, height: 80)
-        let c = manualHandleCenters(rect: rect, outset: 16)
-        XCTAssertFalse(rect.contains(c.move), "move handle must sit off the ellipse")
-        XCTAssertFalse(rect.contains(c.resize), "resize handle must sit off the ellipse")
-        XCTAssertFalse(rect.contains(c.delete), "delete handle must sit off the ellipse")
-        // Move (top) and resize (bottom) are on opposite vertical sides so the two drag targets never
-        // coincide.
-        XCTAssertLessThan(c.move.y, c.resize.y, "move sits above, resize below — drag targets distinct")
+    func test_manualHandleRow_clampsRowOntoScreenAtLeftEdge() {
+        // Ellipse hard against the left edge: the row would push MOVE off-screen (negative x); it must
+        // shift RIGHT so the leftmost handle's near edge stays on screen (centre >= handleSize/2).
+        let rect = CGRect(x: 0, y: 100, width: 20, height: 20)   // midX 10
+        let c = manualHandleRow(rect: rect, handleSize: 32, gap: 10, bottomGap: 10,
+                                viewport: CGSize(width: 400, height: 800))
+        XCTAssertGreaterThanOrEqual(c.move.x, 16 - 0.001, "leftmost handle stays fully on screen")
+        // Order preserved after the shift.
+        XCTAssertLessThan(c.move.x, c.resize.x)
+        XCTAssertLessThan(c.resize.x, c.delete.x)
+    }
+
+    func test_manualHandleRow_clampsRowOntoScreenAtRightEdge() {
+        // Ellipse hard against the right edge: the row would push DELETE off the right; it must shift
+        // LEFT so the rightmost handle's near edge stays on screen (centre <= width - handleSize/2).
+        let viewport = CGSize(width: 400, height: 800)
+        let rect = CGRect(x: 380, y: 100, width: 20, height: 20)   // midX 390
+        let c = manualHandleRow(rect: rect, handleSize: 32, gap: 10, bottomGap: 10, viewport: viewport)
+        XCTAssertLessThanOrEqual(c.delete.x, viewport.width - 16 + 0.001, "rightmost handle stays on screen")
+        XCTAssertLessThan(c.move.x, c.resize.x)
+        XCTAssertLessThan(c.resize.x, c.delete.x)
+    }
+
+    func test_manualHandleRow_flipsAboveWhenEllipseIsTooLow() {
+        // Ellipse near the screen bottom: a below-row would clip off the bottom, so the row flips to
+        // sit ABOVE the ellipse instead (the documented edge case).
+        let viewport = CGSize(width: 400, height: 800)
+        let rect = CGRect(x: 150, y: 760, width: 100, height: 30)   // minY 760, maxY 790, near bottom
+        let c = manualHandleRow(rect: rect, handleSize: 32, gap: 10, bottomGap: 10, viewport: viewport)
+        // belowY + half = 790 + 10 + 16 + 16 = 832 > 800 -> flips above.
+        XCTAssertLessThan(c.move.y, rect.minY, "row flips ABOVE the ellipse when it would clip the bottom")
+        XCTAssertEqual(c.move.y, c.resize.y, accuracy: 0.001)
+        XCTAssertEqual(c.resize.y, c.delete.y, accuracy: 0.001)
     }
 
     func test_fitPoint_thenImagePoint_composesToImageCoords() {

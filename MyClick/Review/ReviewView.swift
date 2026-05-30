@@ -392,6 +392,13 @@ struct ReviewView: View {
                             display: display,
                             zoom: liveZoom,
                             isSelected: selectedManualFaceId == face.id,
+                            onSelect: {
+                                // Instant first-tap select (build 39): the marker consumes its own tap
+                                // and selects this frame, with no animation so the handle row appears at
+                                // once.
+                                var t = Transaction(); t.disablesAnimations = true
+                                withTransaction(t) { selectedManualFaceId = face.id }
+                            },
                             onMove: { rect in queue.updateManualFace(id: face.id, rect: rect) },
                             onRemove: {
                                 queue.removeFace(id: face.id)
@@ -945,11 +952,13 @@ struct ReviewView: View {
         // hit-testing and the image mapping run in fit-space exactly as at zoom 1 (build 31). At fit
         // this is the identity, so behaviour is unchanged when not zoomed.
         let fit = fitPoint(fromCardPoint: location, zoom: liveZoom, pan: livePan, displaySize: display)
-        // Tap routing (build 35). Three cases, in priority order:
+        // Tap routing (build 35, refined build 39). Cases in priority order:
         //  - tap a DETECTED marker -> toggle its hide/show (unchanged).
-        //  - tap a MANUAL ellipse -> SELECT it (reveals the off-circle move/resize/delete handles); a
-        //    selected ellipse is the only one that shows handles. Selection happens HERE (card level),
-        //    not on the marker, so the marker body no longer needs its own tap gesture.
+        //  - tap a MANUAL ellipse -> SELECT it. For an UNSELECTED ellipse this now happens at the
+        //    MARKER (it consumes its own tap for instant first-tap select), so this branch is a safety
+        //    net: a tap that still reaches here inside a manual face SELECTS it and never adds a new
+        //    face. (A tap inside the ALREADY-selected ellipse — whose hit area is removed — also lands
+        //    here and harmlessly re-selects, rather than reverse-detecting a new face underneath it.)
         //  - tap EMPTY space -> if a manual ellipse is currently selected, DESELECT it (clear the id,
         //    do NOT add a new ellipse); otherwise reverse-detect a missed face and add a manual ellipse
         //    (step F). So "tap away" always deselects first; a second tap then adds.
@@ -957,7 +966,7 @@ struct ReviewView: View {
         if let idx = faceIndex(atDisplayPoint: fit, imageSize: imageSize, displaySize: display,
                                faces: faces) {
             if faces[idx].source == .manual {
-                selectedManualFaceId = faces[idx].id       // select, reveal handles
+                selectedManualFaceId = faces[idx].id       // select / re-select, reveal handles
             } else {
                 queue.toggleFace(idx)                       // detected -> toggle (unchanged)
             }
@@ -982,15 +991,19 @@ private extension CGRect {
 /// Overlay for a MANUAL face (step F): a dashed ellipse the human added for a face the machine missed.
 /// Detected faces never use this — their outline is precise, so only `.manual` faces are adjustable.
 ///
-/// Interaction model (build 35): the ellipse is FIRST tapped to SELECT it (selection routes through
-/// the card-level `handleTap`, NOT this view — so the body itself takes no hit testing and a tap falls
-/// through to the card). Only when `isSelected` does it reveal three SMALL coral handles placed OFF the
-/// dashed circle (so a finger on a handle never covers the ellipse it controls):
-///  - MOVE   (top-centre, above the ellipse): drag to reposition the ellipse centre.
-///  - DELETE (top-trailing, outside the corner): tap to remove the ellipse.
-///  - RESIZE (bottom-trailing, outside the corner): drag to resize.
-/// `manualHandleCenters` (pure, unit-tested) places the three around the rect. Unselected, the body is
-/// just the dashed ellipse and is non-interactive (the card-level tap selects/deselects it).
+/// Interaction model (build 39, device feedback): a tap inside the dashed ellipse SELECTS it
+/// INSTANTLY. The ellipse body now carries its OWN tap gesture (a transparent hit area over the
+/// ellipse's bounding rect that calls `onSelect`) so the tap is consumed AT the marker and selects on
+/// the FIRST tap — it no longer falls through the whole card stack and races the card-level
+/// single/double-tap recognisers (which deferred the select by a tap-disambiguation beat and made it
+/// feel like it needed a second tap). A tap inside a manual face therefore never reverse-detects a NEW
+/// face. Only when `isSelected` does it reveal three SMALL coral handles laid out as a ROW (a little
+/// toolbar) directly BELOW the ellipse — MOVE / RESIZE / DELETE, left to right — rendered with NO
+/// entrance animation so they appear the same frame the ellipse is selected:
+///  - MOVE:   drag to reposition the ellipse centre.
+///  - RESIZE: drag to resize.
+///  - DELETE: tap to remove the ellipse.
+/// `manualHandleRow` (pure, unit-tested) places the three below the rect and clamps the row on screen.
 ///
 /// Geometry: the marker renders in FIT-space (from `faceOverlayRect`, inside the card's zoom/pan
 /// transform). Drag translations arrive in SCREEN-space points (a `scaleEffect` on the parent does NOT
@@ -1004,6 +1017,7 @@ private struct ManualFaceMarker: View {
     let display: CGSize
     let zoom: CGFloat
     let isSelected: Bool
+    let onSelect: () -> Void
     let onMove: (CGRect) -> Void
     let onRemove: () -> Void
 
@@ -1013,13 +1027,11 @@ private struct ManualFaceMarker: View {
     @State private var moveBy: CGSize = .zero
     @State private var resizeBy: CGSize = .zero
 
-    // Handle sizing / placement — all device-tunable.
-    private static let handleSize: CGFloat = 32   // tap target for each handle button
-    private static let handleGap: CGFloat = 8     // gap from the dashed ellipse edge to a handle's NEAR edge
-    private static let minSide: CGFloat = 24      // floor so the ellipse can't be dragged to nothing
-    /// Distance from the ellipse edge to a handle's CENTRE: half the button plus the clearance gap, so
-    /// the handle's near edge sits `handleGap` clear of the dashed circle (no overlap).
-    private static var handleOutset: CGFloat { handleSize / 2 + handleGap }
+    // Handle sizing / placement — all device-tunable (build 39: row layout below the ellipse).
+    private static let handleSize: CGFloat = 32     // tap target for each handle button
+    private static let handleRowGap: CGFloat = 10   // gap BETWEEN adjacent handles in the row
+    private static let handleBottomGap: CGFloat = 10 // gap from the ellipse's bottom edge to the row's NEAR edge
+    private static let minSide: CGFloat = 24        // floor so the ellipse can't be dragged to nothing
 
     /// The marker's current fit-space rect = the model rect mapped to fit-space, plus the live drag
     /// deltas converted from screen-space to fit-space (divided by `zoom`).
@@ -1035,38 +1047,64 @@ private struct ManualFaceMarker: View {
 
     var body: some View {
         let r = displayRect
-        // The dashed ellipse body: purely visual. It takes NO hit testing so a tap falls through to the
-        // card-level handleTap (which selects/deselects). A selected ellipse reads slightly brighter.
-        let ellipse = Ellipse()
-            .stroke(Color.white.opacity(isSelected ? 1.0 : 0.85),
-                    style: StrokeStyle(lineWidth: isSelected ? 2.5 : 2, dash: [6, 4]))
-            .frame(width: r.width, height: r.height)
-            .position(x: r.midX, y: r.midY)
-            .allowsHitTesting(false)
+        // The dashed ellipse body: a visual stroke PLUS its own transparent tap target over the
+        // ellipse's bounding rect. The tap target carries `.onTapGesture { onSelect() }`, so a tap
+        // inside the ellipse is consumed HERE and selects on the FIRST tap (build 39) — it no longer
+        // falls through to the card-level recognisers, which deferred the select by a tap
+        // disambiguation beat. A selected ellipse reads slightly brighter.
+        let ellipse = ZStack {
+            // Transparent hit area: fills the bounding rect so a tap anywhere on the ellipse selects.
+            // Skipped while selected — the card-level handleTap then owns deselect / tap-away, and the
+            // handles (on top) own their own gestures.
+            if !isSelected {
+                Rectangle()
+                    .fill(Color.white.opacity(0.001))
+                    .frame(width: r.width, height: r.height)
+                    .position(x: r.midX, y: r.midY)
+                    .contentShape(Rectangle())
+                    .onTapGesture { onSelect() }
+            }
+            Ellipse()
+                .stroke(Color.white.opacity(isSelected ? 1.0 : 0.85),
+                        style: StrokeStyle(lineWidth: isSelected ? 2.5 : 2, dash: [6, 4]))
+                .frame(width: r.width, height: r.height)
+                .position(x: r.midX, y: r.midY)
+                .allowsHitTesting(false)
+        }
 
         ZStack {
             ellipse
             if isSelected {
-                let centres = manualHandleCenters(rect: r, outset: Self.handleOutset)
-                // MOVE (top-centre): drag the ellipse centre. Translation /zoom -> fit-space (build 35).
+                // Three handles in a ROW directly BELOW the ellipse (build 39). No entrance
+                // animation/transition: the row renders the same frame selection flips, so the handles
+                // appear instantly with the selection.
+                let centres = manualHandleRow(rect: r,
+                                              handleSize: Self.handleSize,
+                                              gap: Self.handleRowGap,
+                                              bottomGap: Self.handleBottomGap,
+                                              viewport: display)
+                // MOVE (left): drag the ellipse centre. Translation /zoom -> fit-space (build 35).
                 handle("arrow.up.and.down.and.arrow.left.and.right", at: centres.move)
                     .gesture(
                         DragGesture()
                             .onChanged { moveBy = $0.translation }
                             .onEnded { _ in commit() }
                     )
-                // RESIZE (bottom-trailing, outside the corner): drag to resize.
+                // RESIZE (centre): drag to resize.
                 handle("arrow.up.left.and.arrow.down.right", at: centres.resize)
                     .gesture(
                         DragGesture()
                             .onChanged { resizeBy = $0.translation }
                             .onEnded { _ in commit() }
                     )
-                // DELETE (top-trailing, outside the corner): tap to remove.
+                // DELETE (right): tap to remove.
                 handle("trash", at: centres.delete)
                     .onTapGesture { onRemove() }
             }
         }
+        // No implicit animation on the selection toggle, so the handle row has NO entrance delay
+        // (build 39): the handles appear the same frame the ellipse becomes selected.
+        .animation(nil, value: isSelected)
     }
 
     /// One small coral circular handle button with an SF Symbol, positioned at `centre` (fit-space).
