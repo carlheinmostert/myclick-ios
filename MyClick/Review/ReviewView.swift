@@ -9,7 +9,10 @@ import CoreGraphics
 /// fit this shared total. Device-tunable: change this one value to retune every action's pace at once.
 enum ReviewActionTiming {
     /// Total duration of every review action's exit/entry animation. One number, tuned on device.
-    static let total: Double = 0.42
+    /// Build 45: doubled 0.42 -> 0.84 on device feedback (the triage exits read a touch fast). Keeps
+    /// Save/Discard/Skip/Undo uniform — they all scale off this — just slower; Discard's internal beats
+    /// scale with it too.
+    static let total: Double = 0.84
 }
 
 /// Captures the on-screen centre of the folder ("Save") glyph so the save animation can fly the
@@ -68,14 +71,18 @@ struct ReviewView: View {
     @State private var drag: CGSize = .zero
     // The currently SELECTED manual ellipse (build 35). Only the selected manual face shows the three
     // off-circle handles (move / resize / delete); every other manual face renders as a plain dashed
-    // ellipse. A tap on a manual ellipse selects it (see handleTap); a tap on empty space deselects;
-    // deleting clears it so no dangling id survives. Reset to nil whenever the focus card changes.
+    // ellipse. A tap on a manual ellipse selects it (routed from the annotation layer via onSelectFace);
+    // a tap on empty space deselects; deleting clears it so no dangling id survives. Reset to nil
+    // whenever the focus card changes.
     @State private var selectedManualFaceId: UUID?
-    // Zoom/pan (build 42): the zoom/pan surface is now a native UIScrollView (ZoomableImageView). The
-    // scroll view publishes its live geometry here — the drawn image's frame in card space + the
-    // current zoom scale — and the marker overlay reads it to stay glued to the photo. SwiftUI no
-    // longer owns the zoom transform; the old hand-rolled scaleEffect/offset/clampPan is gone.
-    @State private var scrollTransform = ScrollTransform(imageFrameInCard: .zero, imageSize: .zero, zoomScale: 1)
+    // Zoom (build 42, re-architected build 45): the zoom/pan surface is a native UIScrollView
+    // (ZoomableImageView). The MARKERS now live INSIDE the scroll view's zooming CONTAINER (a UIKit
+    // annotation layer that is a sibling of the photo image view), so they scale WITH the photo
+    // natively — SwiftUI no longer renders a marker overlay that chased the published scroll transform.
+    // The scroll view publishes only the live ZOOM SCALAR back here, which drives zoom-mode UI (fade the
+    // triage controls, show the reset button). The drawn-image frame / `ScrollTransform` plumbing the
+    // SwiftUI overlay needed is gone with it.
+    @State private var liveZoomScale: CGFloat = 1
     // Bumped to COMMAND the scroll view back to fit (reset-zoom button; jump to another card). The
     // ZoomableImageView animates to fit when this changes.
     @State private var resetToken = 0
@@ -130,8 +137,8 @@ struct ReviewView: View {
     // handed to it. Device-tunable.
     private let maxZoom: CGFloat = 5      // deepest pinch-in (spec §2 / §7)
     private let doubleTapZoom: CGFloat = 2.5  // the zoomed level a double-tap toggles to
-    /// The scroll view's current zoom scale (1 == fit), read from the published transform.
-    private var liveZoom: CGFloat { scrollTransform.zoomScale }
+    /// The scroll view's current zoom scale (1 == fit), read from the published scalar (build 45).
+    private var liveZoom: CGFloat { liveZoomScale }
     /// True whenever the card is zoomed past fit (build 39/42). Zooming in is an INSPECT/FIX mode: the
     /// four triage controls fade out + go non-interactive, the trust chip hides, and a reset-zoom
     /// button appears top-right. A tiny epsilon avoids flicker at the exact fit boundary. Driven by the
@@ -355,11 +362,12 @@ struct ReviewView: View {
             // below animate. At fit the two are pixel-identical, so the swap is invisible.
             let exiting = triageExitImage != nil
 
-            // The card GROUP: the zoom/pan SURFACE (native scroll view OR the SwiftUI exit image +
-            // discard pixelation preview) with the marker/handle overlay on top. The triage
-            // offset/fold/exit transforms wrap the WHOLE group; they only ever have visible effect at
-            // FIT (where the exit image is shown), so they animate the SwiftUI image, not the scroll
-            // view. The marker overlay reads the published scroll transform to stay glued to the photo.
+            // The card GROUP: the zoom/pan SURFACE — either the native scroll view (which now carries the
+            // markers INSIDE its zooming container, build 45) OR, during a triage exit, the SwiftUI exit
+            // image + discard pixelation preview. The triage offset/fold/exit transforms wrap the WHOLE
+            // group; they only ever have visible effect at FIT (where the exit image is shown), so they
+            // animate the SwiftUI image, not the scroll view. There is no separate SwiftUI marker overlay
+            // any more — the markers ride the photo natively inside the scroll view.
             ZStack {
                 // (1) ZOOM/PAN SURFACE.
                 ZStack {
@@ -371,22 +379,56 @@ struct ReviewView: View {
                             .frame(width: display.width, height: display.height)
                     } else if let obscured {
                         // Normal: the native UIScrollView-backed zoom/pan surface (build 42, gestures
-                        // re-architected build 43). Apple-Photos pinch/pan/momentum/rubber-band,
-                        // double-tap to toggle fit <-> 2.5x — all the scroll view's OWN recognisers,
-                        // always enabled, never blocked (the build-42 full-area SwiftUI triage overlay
-                        // that swallowed the pinch is GONE). The single tap and the single-finger triage
-                        // swipe are coexisting UIKit recognisers INSIDE the scroll view (see
-                        // ZoomableImageView), reported back through these closures: the tap routes through
-                        // handleTap; the triage drag drives the live preview and commits seeded with the
-                        // release offset so a swipe exit is continuous with the button exit.
+                        // re-architected build 43, MARKERS moved into the zooming container build 45).
+                        // Apple-Photos pinch/pan/momentum/rubber-band, double-tap to toggle fit <-> 2.5x —
+                        // all the scroll view's OWN recognisers, always enabled, never blocked. The
+                        // single tap and the single-finger triage swipe are coexisting UIKit recognisers
+                        // INSIDE the scroll view, and the markers are a UIKit annotation layer INSIDE the
+                        // zooming container, so they scale with the photo natively. Reported back through
+                        // these closures: the marker taps/handles drive ReviewQueue; the triage drag drives
+                        // the live preview and commits seeded with the release offset so a swipe exit is
+                        // continuous with the button exit.
                         ZoomableImageView(image: obscured,
                                           imageSize: imageSize,
                                           maxZoom: maxZoom,
                                           doubleTapZoom: doubleTapZoom,
-                                          transform: $scrollTransform,
                                           resetToken: resetToken,
-                                          onTap: { cardPoint in
-                                              handleTap(cardPoint, imageSize: imageSize, display: display)
+                                          markers: markerSpecs(for: item),
+                                          selectedFaceId: selectedManualFaceId,
+                                          // Selection + handles are a FIT-mode action: while zoomed the
+                                          // marker layer stops hit-testing so a manual ellipse can't
+                                          // swallow a pan (a touch falls through to the scroll view).
+                                          markersInteractive: !zoomed,
+                                          zoomScale: $liveZoomScale,
+                                          onAddFace: { imagePoint in
+                                              // Reverse-detect + add; born SELECTED (issue D) so the
+                                              // 3-handle toolbar shows immediately. addManualFace returns
+                                              // the new id (build 44); the select is written without
+                                              // animation so the handles appear the same frame.
+                                              if let newId = queue.addManualFace(atImagePoint: imagePoint) {
+                                                  var t = Transaction(); t.disablesAnimations = true
+                                                  withTransaction(t) { selectedManualFaceId = newId }
+                                              }
+                                          },
+                                          onSelectFace: { id in
+                                              var t = Transaction(); t.disablesAnimations = true
+                                              withTransaction(t) { selectedManualFaceId = id }
+                                          },
+                                          onToggleDetected: { id in
+                                              if let idx = item.faces.firstIndex(where: { $0.id == id }) {
+                                                  queue.toggleFace(idx)
+                                              }
+                                          },
+                                          onUpdateFace: { id, rect in
+                                              queue.updateManualFace(id: id, rect: rect)
+                                          },
+                                          onRemoveFace: { id in
+                                              queue.removeFace(id: id)
+                                              if selectedManualFaceId == id { selectedManualFaceId = nil }
+                                          },
+                                          onDeselect: {
+                                              var t = Transaction(); t.disablesAnimations = true
+                                              withTransaction(t) { selectedManualFaceId = nil }
                                           },
                                           onTriageChanged: { translation in
                                               drag = translation
@@ -427,57 +469,18 @@ struct ReviewView: View {
                 }
                 .frame(width: display.width, height: display.height)
 
-                // (2) MARKER / HANDLE OVERLAY (build 43). NO full-area layer here any more: the
-                // build-42 transparent `Color.clear` that owned the tap + triage swipe sat full-area
-                // ABOVE the scroll view and SWALLOWED THE PINCH (zoom died). The tap and the triage swipe
-                // are now coexisting UIKit recognisers INSIDE the scroll view (see ZoomableImageView), so
-                // nothing full-area sits above it and the native pinch/pan/double-tap are untouched.
-                //
-                // This overlay hit-tests ONLY on the marker/handle SHAPES (small targets), never a
-                // full-area background — so an empty-area touch falls THROUGH to the scroll view's pinch.
-                // Detected faces show a plain (non-interactive) outline — taps on them fall through to
-                // the scroll view's tap recogniser -> handleTap. MANUAL faces get an interactive dashed
-                // ellipse (its OWN first-tap select, fix #3) + the 3-handle row (own drag/tap). Both
-                // position via the PUBLISHED scroll transform (`cardRect`), so they track the photo at any
-                // zoom/pan; the stroke + handles are constant on-screen size (un-scaled overlay). Hidden
-                // while a triage exit plays (the transforms animate the image alone). It is also made
-                // non-hit-testing while ZOOMED so a manual ellipse can't intercept a pan (the handles are
-                // edit affordances and selection is a fit-mode action).
-                if !exiting {
-                    ZStack {
-                        ForEach(item.faces) { face in
-                            if face.source == .manual {
-                                ManualFaceMarker(
-                                    face: face,
-                                    transform: scrollTransform,
-                                    viewport: display,
-                                    isSelected: selectedManualFaceId == face.id,
-                                    onSelect: {
-                                        var t = Transaction(); t.disablesAnimations = true
-                                        withTransaction(t) { selectedManualFaceId = face.id }
-                                    },
-                                    onMove: { rect in queue.updateManualFace(id: face.id, rect: rect) },
-                                    onRemove: {
-                                        queue.removeFace(id: face.id)
-                                        if selectedManualFaceId == face.id { selectedManualFaceId = nil }
-                                    }
-                                )
-                            } else {
-                                let r = cardRect(fromImageRect: face.rect, transform: scrollTransform)
-                                RoundedRectangle(cornerRadius: 6)
-                                    .stroke(face.isHidden ? Color.white.opacity(0.7) : Color.green,
-                                            lineWidth: 2)
-                                    .frame(width: r.width, height: r.height)
-                                    .position(x: r.midX, y: r.midY)
-                                    .allowsHitTesting(false)
-                            }
-                        }
-                    }
-                    // Edit affordances are a FIT-mode action; while zoomed the whole marker overlay stops
-                    // hit-testing so a manual ellipse can't swallow a pan (a touch falls through to the
-                    // scroll view, which pans). Selection / handles return at fit.
-                    .allowsHitTesting(!zoomed)
-                }
+                // (2) MARKERS now live INSIDE the scroll view's zooming CONTAINER (build 45) — a UIKit
+                // `MarkerAnnotationView` that is a sibling of the photo image view, so it scales WITH the
+                // photo natively. There is NO SwiftUI marker overlay here any more: the old overlay had to
+                // chase the published scroll transform every frame, and on device it lost the race (markers
+                // lagged the zoom, a created blur landed offset up-and-right, you couldn't add while
+                // zoomed, a marker blocked the pinch). Rendering + gesture handling for the markers moved
+                // into `ZoomableImageView`/`MarkerAnnotationView`; the model still lives here (the
+                // `onAddFace`/`onSelectFace`/`onToggleDetected`/`onUpdateFace`/`onRemoveFace`/`onDeselect`
+                // closures drive `ReviewQueue`, and `markerSpecs(for:)` + `selectedManualFaceId` flow back
+                // IN so the layer re-renders). During a triage exit the scroll view is hidden (a plain
+                // SwiftUI image carries the transforms), so its markers are hidden with it — nothing to do
+                // here.
             }
             // The TRIAGE transforms wrap the whole group. They are identity at rest and during a pan
             // (zoomed); they only animate during a triage drag/exit, all of which happen at fit on the
@@ -497,11 +500,6 @@ struct ReviewView: View {
                 cardSize = display
                 renderPixPreview(for: item)
                 refreshObscuredCache(for: item)
-                // Seed the transform to fit so the overlay is placed correctly before the scroll view
-                // first publishes (the scroll view then overwrites it with the live value).
-                if scrollTransform.imageFrameInCard == .zero {
-                    scrollTransform = ScrollTransform.fitted(imageSize: imageSize, in: display)
-                }
             }
             .onChange(of: display) { _, newValue in cardSize = newValue }
             .onChange(of: item.blurRects) { _, _ in refreshObscuredCache(for: item) }
@@ -518,7 +516,6 @@ struct ReviewView: View {
                 resetToken += 1   // tell the scroll view to return to fit for the new card (build 42)
                 var t = Transaction(); t.disablesAnimations = true
                 withTransaction(t) {
-                    scrollTransform = ScrollTransform.fitted(imageSize: imageSize, in: display)
                     drag = .zero; saveFold = 0
                     exitOffset = .zero; exitScale = 1; exitOpacity = 1
                     if !undoInFlight { entryOffset = .zero; entryScale = 1 }
@@ -895,173 +892,22 @@ struct ReviewView: View {
         commitTick += 1
     }
 
-    private func handleTap(_ location: CGPoint, imageSize: CGSize, display: CGSize) {
-        // The tap arrives in the card's coordinate space (the scroll view fills the card). Map it
-        // straight to IMAGE pixels through the published scroll transform — the inverse of how markers
-        // are placed (build 42). At fit or any zoom/pan, this lands on the pixel under the finger.
-        let p = imagePoint(fromCardPoint: location, transform: scrollTransform)
-        // Tap routing (build 35, refined 39/42). Cases in priority order:
-        //  - tap a DETECTED marker -> toggle its hide/show.
-        //  - tap a MANUAL ellipse -> SELECT it (the marker also consumes its own tap for instant
-        //    first-tap select; this is the safety net).
-        //  - tap EMPTY space -> deselect first if something is selected; otherwise reverse-detect a
-        //    missed face and add a manual ellipse.
-        // Hit-test in IMAGE pixels (the tap is already there), topmost face wins.
-        let faces = queue.current?.faces ?? []
-        if let idx = faces.indices.reversed().first(where: { faces[$0].rect.contains(p) }) {
-            if faces[idx].source == .manual {
-                selectedManualFaceId = faces[idx].id       // select / re-select, reveal handles
-            } else {
-                queue.toggleFace(idx)                       // detected -> toggle (unchanged)
-            }
-            return
-        }
-        // Empty-space tap: deselect first if something is selected, swallowing this tap.
-        if selectedManualFaceId != nil {
-            selectedManualFaceId = nil
-            return
-        }
-        // Nothing selected: only treat taps inside the drawn photo as add-a-face; ignore letterbox margins.
-        guard p.x >= 0, p.y >= 0, p.x <= imageSize.width, p.y <= imageSize.height else { return }
-        // A created blur is born SELECTED (issue D): auto-select the new face so its 3-handle toolbar
-        // shows immediately and it can be moved/resized without a second tap. The select is written
-        // without animation so the handle row appears the same frame as the ellipse.
-        if let newId = queue.addManualFace(atImagePoint: p) {
-            var t = Transaction(); t.disablesAnimations = true
-            withTransaction(t) { selectedManualFaceId = newId }
+    /// Project the current item's faces into the flat `[MarkerSpec]` the UIKit annotation layer draws
+    /// (build 45). Detected faces become display-only outlines (green kept / white obscured); manual
+    /// faces become interactive dashed ellipses. The layer renders these in CONTAINER coords and
+    /// counter-scales the stroke + handles — no SwiftUI transform-sync. Tap/handle routing is handled in
+    /// `ZoomableImageView`'s coordinator and reported back through the `onAddFace`/`onSelectFace`/
+    /// `onToggleDetected`/`onUpdateFace`/`onRemoveFace`/`onDeselect` closures (which drive `ReviewQueue`).
+    private func markerSpecs(for item: ReviewItem) -> [MarkerSpec] {
+        item.faces.map { face in
+            MarkerSpec(id: face.id,
+                       imageRect: face.rect,
+                       isManual: face.source == .manual,
+                       isHidden: face.isHidden)
         }
     }
 }
 
 private extension CGRect {
     var center: CGPoint { CGPoint(x: midX, y: midY) }
-}
-
-/// Overlay for a MANUAL face (step F): a dashed ellipse the human added for a face the machine missed.
-/// Detected faces never use this — their outline is precise, so only `.manual` faces are adjustable.
-///
-/// Interaction model (build 39, device feedback): a tap inside the dashed ellipse SELECTS it
-/// INSTANTLY. The ellipse body now carries its OWN tap gesture (a transparent hit area over the
-/// ellipse's bounding rect that calls `onSelect`) so the tap is consumed AT the marker and selects on
-/// the FIRST tap — it no longer falls through the whole card stack and races the card-level
-/// single/double-tap recognisers (which deferred the select by a tap-disambiguation beat and made it
-/// feel like it needed a second tap). A tap inside a manual face therefore never reverse-detects a NEW
-/// face. Only when `isSelected` does it reveal three SMALL coral handles laid out as a ROW (a little
-/// toolbar) directly BELOW the ellipse — MOVE / RESIZE / DELETE, left to right — rendered with NO
-/// entrance animation so they appear the same frame the ellipse is selected:
-///  - MOVE:   drag to reposition the ellipse centre.
-///  - RESIZE: drag to resize.
-///  - DELETE: tap to remove the ellipse.
-/// `manualHandleRow` (pure, unit-tested) places the three below the rect and clamps the row on screen.
-///
-/// Geometry (build 42): the marker renders in CARD space (a plain SwiftUI overlay drawn at 1:1 screen
-/// scale, ON TOP of the native scroll view — NOT inside any scaleEffect). The ellipse's bounding rect
-/// is the face rect projected through the published `ScrollTransform` (`cardRect`), so it tracks the
-/// photo at any zoom/pan. Because the overlay is NOT scaled, the dashed STROKE weight and the handle
-/// BUTTONS are already a constant on-screen size at every zoom (the "counter-scale by 1/zoomScale"
-/// requirement, realised by drawing un-scaled) — the device complaint that handles ballooned at 3x came
-/// from the old marker living inside `.scaleEffect(zoom)`. Drag translations also arrive in screen/card
-/// points, so they apply directly to the card-space rect; on commit the result is converted back to
-/// IMAGE coords via `imageRect(fromCardRect:)` (which divides by the effective scale) and pushed up
-/// through `onMove`, so the obscured render and the saved blur stay in sync.
-private struct ManualFaceMarker: View {
-    let face: ReviewFace
-    let transform: ScrollTransform
-    let viewport: CGSize
-    let isSelected: Bool
-    let onSelect: () -> Void
-    let onMove: (CGRect) -> Void
-    let onRemove: () -> Void
-
-    /// Live drag translations (card/screen points) applied on TOP of the projected rect, so the marker
-    /// tracks the finger without re-reading the model mid-gesture. Applied directly (no /zoom): the
-    /// overlay is un-scaled, so a finger drag of N points moves the rect N card-points at any zoom.
-    @State private var moveBy: CGSize = .zero
-    @State private var resizeBy: CGSize = .zero
-
-    // Handle sizing / placement — all device-tunable, constant SCREEN points at any zoom.
-    private static let handleSize: CGFloat = 32     // tap target for each handle button
-    private static let handleRowGap: CGFloat = 10   // gap BETWEEN adjacent handles in the row
-    private static let handleBottomGap: CGFloat = 10 // gap from the ellipse's bottom edge to the row's NEAR edge
-    private static let minSide: CGFloat = 24        // floor (card points) so the ellipse can't shrink to nothing
-
-    /// The marker's current CARD-space rect = the model rect projected through the scroll transform,
-    /// plus the live drag deltas (applied directly — card space already folds in zoom).
-    private var cardSpaceRect: CGRect {
-        let base = cardRect(fromImageRect: face.rect, transform: transform)
-        let w = max(Self.minSide, base.width + resizeBy.width)
-        let h = max(Self.minSide, base.height + resizeBy.height)
-        return CGRect(x: base.minX + moveBy.width, y: base.minY + moveBy.height, width: w, height: h)
-    }
-
-    var body: some View {
-        let r = cardSpaceRect
-        // The dashed ellipse body: a visual stroke PLUS its own transparent tap target over the
-        // ellipse's bounding rect. The tap target consumes the tap so a manual face selects on the
-        // FIRST tap. The stroke weight is a fixed screen-point width (constant at any zoom because the
-        // overlay is un-scaled — build 42).
-        let ellipse = ZStack {
-            if !isSelected {
-                Rectangle()
-                    .fill(Color.white.opacity(0.001))
-                    .frame(width: r.width, height: r.height)
-                    .position(x: r.midX, y: r.midY)
-                    .contentShape(Rectangle())
-                    .onTapGesture { onSelect() }
-            }
-            Ellipse()
-                .stroke(Color.white.opacity(isSelected ? 1.0 : 0.85),
-                        style: StrokeStyle(lineWidth: isSelected ? 2.5 : 2, dash: [6, 4]))
-                .frame(width: r.width, height: r.height)
-                .position(x: r.midX, y: r.midY)
-                .allowsHitTesting(false)
-        }
-
-        ZStack {
-            ellipse
-            if isSelected {
-                // Three handles in a ROW directly BELOW the ellipse, constant screen size at any zoom.
-                let centres = manualHandleRow(rect: r,
-                                              handleSize: Self.handleSize,
-                                              gap: Self.handleRowGap,
-                                              bottomGap: Self.handleBottomGap,
-                                              viewport: viewport)
-                handle("arrow.up.and.down.and.arrow.left.and.right", at: centres.move)
-                    .gesture(
-                        DragGesture()
-                            .onChanged { moveBy = $0.translation }
-                            .onEnded { _ in commit() }
-                    )
-                handle("arrow.up.left.and.arrow.down.right", at: centres.resize)
-                    .gesture(
-                        DragGesture()
-                            .onChanged { resizeBy = $0.translation }
-                            .onEnded { _ in commit() }
-                    )
-                handle("trash", at: centres.delete)
-                    .onTapGesture { onRemove() }
-            }
-        }
-        // No implicit animation on the selection toggle, so the handle row has NO entrance delay.
-        .animation(nil, value: isSelected)
-    }
-
-    /// One small coral circular handle button with an SF Symbol, positioned at `centre` (card space).
-    private func handle(_ symbol: String, at centre: CGPoint) -> some View {
-        Circle()
-            .fill(Color.brandAccent)
-            .overlay(Image(systemName: symbol)
-                .font(.system(size: 13, weight: .bold)).foregroundStyle(.white))
-            .frame(width: Self.handleSize, height: Self.handleSize)
-            .contentShape(Circle())
-            .position(x: centre.x, y: centre.y)
-    }
-
-    /// Convert the live card-space rect back to image coords, push it up, and zero the live deltas.
-    private func commit() {
-        let imgRect = imageRect(fromCardRect: cardSpaceRect, transform: transform)
-        onMove(imgRect)
-        moveBy = .zero
-        resizeBy = .zero
-    }
 }

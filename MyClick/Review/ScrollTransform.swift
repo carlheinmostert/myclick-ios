@@ -54,6 +54,50 @@ func cardRect(fromImageRect r: CGRect, transform t: ScrollTransform) -> CGRect {
                   width: r.width * sx, height: r.height * sy)
 }
 
+// MARK: container-space mapping (build 45)
+//
+// The marker/handle layer now lives INSIDE the scroll view's zooming content (build 45): an
+// annotation `UIView` is a sibling of the `UIImageView` inside one CONTAINER view, and the scroll view
+// zooms the container. Because the container is what scales, markers drawn in CONTAINER coordinates
+// scale WITH the photo natively — no transform-sync. The container is sized to the drawn-image rect at
+// zoom 1 (the aspect-fit size), so a face's image-pixel rect maps into container coords with a SINGLE
+// scale `containerSize / imagePixelSize` (no letterbox offset — the container IS the drawn image, with
+// its own origin). These two pure helpers are the only coordinate maths the annotation layer needs;
+// zoom/pan are handled by the scroll view scaling the container, not by these functions.
+
+/// Map a rect in IMAGE pixel coordinates (top-left origin) to CONTAINER coordinates — the annotation
+/// layer's own space, which is the drawn image at zoom 1. Linear single-scale: image-px
+/// (0,0)...(imageSize) maps onto (0,0)...(containerSize). No letterbox offset because the container's
+/// origin IS the image's top-left. The scroll view then scales the container by the live zoom, so the
+/// rendered marker tracks the photo for free. Pure + unit-tested.
+func containerRect(fromImageRect r: CGRect, imageSize: CGSize, containerSize: CGSize) -> CGRect {
+    guard imageSize.width > 0, imageSize.height > 0 else { return .zero }
+    let sx = containerSize.width / imageSize.width
+    let sy = containerSize.height / imageSize.height
+    return CGRect(x: r.minX * sx, y: r.minY * sy, width: r.width * sx, height: r.height * sy)
+}
+
+/// Map a point in CONTAINER coordinates (a tap hit-tested inside the annotation layer / image view)
+/// back to IMAGE pixel coordinates — the inverse of `containerRect`. Used by tap-to-add
+/// (reverse-detect) and the handle drags to find the pixel under the finger at any zoom/pan (the scroll
+/// view already converts the screen touch into container space before this runs). Not clamped: a tap in
+/// the letterbox margin yields an out-of-bounds image point the caller validates. Pure + unit-tested.
+func imagePoint(fromContainerPoint p: CGPoint, imageSize: CGSize, containerSize: CGSize) -> CGPoint {
+    guard containerSize.width > 0, containerSize.height > 0 else { return .zero }
+    return CGPoint(x: p.x / containerSize.width * imageSize.width,
+                   y: p.y / containerSize.height * imageSize.height)
+}
+
+/// Map a rect in CONTAINER coordinates back to IMAGE pixel coordinates — the inverse of
+/// `containerRect`. Used when a manual ellipse is dragged/resized in container space and its new
+/// image-space rect is written back through `queue.updateManualFace`. Not clamped. Pure + unit-tested.
+func imageRect(fromContainerRect r: CGRect, imageSize: CGSize, containerSize: CGSize) -> CGRect {
+    guard containerSize.width > 0, containerSize.height > 0 else { return .zero }
+    let sx = imageSize.width / containerSize.width
+    let sy = imageSize.height / containerSize.height
+    return CGRect(x: r.minX * sx, y: r.minY * sy, width: r.width * sx, height: r.height * sy)
+}
+
 /// Map a point in CARD coordinates (a tap on the overlay) back to IMAGE pixel coordinates through the
 /// published scroll transform — the inverse of `cardRect`. Used by tap-to-add (reverse-detect) to find
 /// the pixel under the finger at any zoom/pan. Not clamped: a tap in the letterbox margin yields an

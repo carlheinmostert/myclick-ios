@@ -131,4 +131,86 @@ final class ScrollTransformTests: XCTestCase {
         XCTAssertEqual(imagePoint(fromCardPoint: CGPoint(x: 5, y: 6), transform: t), .zero)
         XCTAssertEqual(imageRect(fromCardRect: CGRect(x: 1, y: 2, width: 3, height: 4), transform: t), .zero)
     }
+
+    // MARK: container-space mapping (build 45) — markers live INSIDE the scroll view's zooming container
+    //
+    // The marker/handle layer is now a UIKit annotation view that is a sibling of the photo image view
+    // INSIDE one container; the scroll view zooms the container so markers scale with the photo natively.
+    // The annotation view draws in CONTAINER coords (the drawn image at zoom 1), so an image-px rect maps
+    // in with a SINGLE scale `containerSize / imagePixelSize` (NO letterbox offset — the container origin
+    // IS the image's top-left). Zoom/pan never enter these helpers — the scroll view handles that.
+
+    func test_containerRect_scalesImagePxIntoContainer_noLetterboxOffset() {
+        // 100x200 image drawn into a 50x100 container (the aspect-fit size). Scale 0.5 on both axes.
+        // image (10,20,20,40) -> container (5,10,10,20). No offset: the container origin is the image's.
+        let r = containerRect(fromImageRect: CGRect(x: 10, y: 20, width: 20, height: 40),
+                              imageSize: CGSize(width: 100, height: 200),
+                              containerSize: CGSize(width: 50, height: 100))
+        XCTAssertEqual(r.minX, 5, accuracy: 0.001)
+        XCTAssertEqual(r.minY, 10, accuracy: 0.001)
+        XCTAssertEqual(r.width, 10, accuracy: 0.001)
+        XCTAssertEqual(r.height, 20, accuracy: 0.001)
+    }
+
+    func test_imagePointFromContainer_invertsContainerRect() {
+        // A container point maps back to image px through the same single scale.
+        let imageSize = CGSize(width: 100, height: 200)
+        let containerSize = CGSize(width: 50, height: 100)
+        let p = imagePoint(fromContainerPoint: CGPoint(x: 5, y: 10), imageSize: imageSize, containerSize: containerSize)
+        XCTAssertEqual(p.x, 10, accuracy: 0.001)   // 5 / 0.5
+        XCTAssertEqual(p.y, 20, accuracy: 0.001)   // 10 / 0.5
+    }
+
+    func test_containerRect_imageRect_roundTrip() {
+        // place a marker (image -> container) then write a dragged ellipse back (container -> image).
+        let imageSize = CGSize(width: 300, height: 400)
+        let containerSize = CGSize(width: 150, height: 200)   // 0.5 scale
+        let imgRect = CGRect(x: 33, y: 71, width: 44, height: 55)
+        let cont = containerRect(fromImageRect: imgRect, imageSize: imageSize, containerSize: containerSize)
+        let back = imageRect(fromContainerRect: cont, imageSize: imageSize, containerSize: containerSize)
+        XCTAssertEqual(back.minX, imgRect.minX, accuracy: 0.001)
+        XCTAssertEqual(back.minY, imgRect.minY, accuracy: 0.001)
+        XCTAssertEqual(back.width, imgRect.width, accuracy: 0.001)
+        XCTAssertEqual(back.height, imgRect.height, accuracy: 0.001)
+    }
+
+    func test_imagePointFromContainer_containerRect_roundTrip_pointInsideMarker() {
+        // tap-to-add then re-project: an image point -> container -> image returns the original. This is
+        // exactly the reverse-detect path: the coordinator takes the tap in container space, converts to
+        // image px (add), and the new ellipse re-projects back into container space to render.
+        let imageSize = CGSize(width: 300, height: 400)
+        let containerSize = CGSize(width: 150, height: 200)
+        let imgPoint = CGPoint(x: 173, y: 255)
+        let cont = containerRect(fromImageRect: CGRect(origin: imgPoint, size: .zero),
+                                 imageSize: imageSize, containerSize: containerSize)
+        let back = imagePoint(fromContainerPoint: CGPoint(x: cont.minX, y: cont.minY),
+                              imageSize: imageSize, containerSize: containerSize)
+        XCTAssertEqual(back.x, imgPoint.x, accuracy: 0.001)
+        XCTAssertEqual(back.y, imgPoint.y, accuracy: 0.001)
+    }
+
+    func test_containerMapping_nonUniformScale_independentAxes() {
+        // A container that is NOT a uniform scale of the image (e.g. if the container were stretched):
+        // each axis scales independently, and the round-trip still holds.
+        let imageSize = CGSize(width: 200, height: 100)
+        let containerSize = CGSize(width: 50, height: 60)   // sx 0.25, sy 0.6
+        let r = containerRect(fromImageRect: CGRect(x: 40, y: 10, width: 80, height: 20),
+                              imageSize: imageSize, containerSize: containerSize)
+        XCTAssertEqual(r.minX, 10, accuracy: 0.001)   // 40 * 0.25
+        XCTAssertEqual(r.minY, 6, accuracy: 0.001)    // 10 * 0.6
+        XCTAssertEqual(r.width, 20, accuracy: 0.001)  // 80 * 0.25
+        XCTAssertEqual(r.height, 12, accuracy: 0.001) // 20 * 0.6
+        let back = imageRect(fromContainerRect: r, imageSize: imageSize, containerSize: containerSize)
+        XCTAssertEqual(back.minX, 40, accuracy: 0.001)
+        XCTAssertEqual(back.height, 20, accuracy: 0.001)
+    }
+
+    func test_containerMapping_degenerate_returnsZeroNotNaN() {
+        XCTAssertEqual(containerRect(fromImageRect: CGRect(x: 1, y: 2, width: 3, height: 4),
+                                     imageSize: .zero, containerSize: CGSize(width: 10, height: 10)), .zero)
+        XCTAssertEqual(imagePoint(fromContainerPoint: CGPoint(x: 5, y: 6),
+                                  imageSize: CGSize(width: 10, height: 10), containerSize: .zero), .zero)
+        XCTAssertEqual(imageRect(fromContainerRect: CGRect(x: 1, y: 2, width: 3, height: 4),
+                                 imageSize: CGSize(width: 10, height: 10), containerSize: .zero), .zero)
+    }
 }
