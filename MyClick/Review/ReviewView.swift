@@ -182,12 +182,19 @@ struct ReviewView: View {
                 if settings.cardAdvanceStyle == .expose, queue.count > 1 {
                     VStack {
                         Spacer()
-                        UpcomingStrip(
-                            items: queue.items,
-                            currentIndex: queue.currentIndex,
-                            render: { item in queue.obscured(item).map { Image(decorative: $0, scale: 1, orientation: .up) } },
-                            onScrub: { queue.jumpTo($0) }
-                        )
+                        // GeometryReader hands the strip its usable width so the fit-to-width thumb
+                        // sizing (ScrubberLayout) lays the WHOLE tray within the screen — never wider,
+                        // so the side controls stay on screen at any count (CHANGE 1).
+                        GeometryReader { proxy in
+                            UpcomingStrip(
+                                items: queue.items,
+                                currentIndex: queue.currentIndex,
+                                availableWidth: proxy.size.width,
+                                render: { item in queue.obscured(item).map { Image(decorative: $0, scale: 1, orientation: .up) } },
+                                onScrub: { queue.jumpTo($0) }
+                            )
+                        }
+                        .frame(height: ReviewView.carouselHeight)
                         .padding(.bottom, ReviewView.carouselBottomPad)
                     }
                 }
@@ -553,6 +560,13 @@ struct ReviewView: View {
                 directionControl("arrow.uturn.backward", "Undo", controlAccent, .undo)
                     .scaleEffect(undoBump ? 1.18 : 1)
                     .animation(.spring(response: 0.25, dampingFraction: 0.5), value: undoBump)
+                    // Disabled state (CHANGE 2): when there's nothing to undo, the control DIMS and
+                    // stops taking taps, so it's clear an Undo would do nothing (the right-swipe is
+                    // separately guarded in `commit`). Re-brightens the instant a discard/skip makes a
+                    // card restorable.
+                    .opacity(queue.canUndo ? 1 : 0.3)
+                    .allowsHitTesting(queue.canUndo)
+                    .animation(.easeInOut(duration: 0.2), value: queue.canUndo)
                     // Publish this glyph's bounds so the restored card grows OUT of it (FIX 3 mirror of save).
                     .anchorPreference(key: UndoCenterKey.self, value: .bounds) { $0 }
                     .padding(.trailing, 12)
@@ -679,6 +693,10 @@ struct ReviewView: View {
     }
 
     private func commit(_ action: SwipeAction) {
+        // Empty-undo guard (CHANGE 2): if there is nothing to restore (e.g. right after a save, which
+        // is not undoable), an Undo does NOTHING — no entry animation, no bump, no haptic. Both the
+        // Undo button tap and the right-swipe route through here, so this one guard covers both.
+        if action == .undo, !queue.canUndo { return }
         // Stamp a new generation at the START of every commit (FIX 5). Deferred queue mutations
         // capture this and bail if a newer action has since fired, so a stale completion can't
         // double-mutate the queue.

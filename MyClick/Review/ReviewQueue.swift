@@ -16,6 +16,11 @@ final class ReviewQueue: ObservableObject {
     /// Set when a save fails (render failure or a Photos write throw) so the screen can surface it.
     /// Cleared by the view after presenting; mirrors the viewfinder's `lastError` alert pattern.
     @Published var lastError: String?
+    /// Whether there is a discarded/skipped card to restore. Published so the Undo control can dim +
+    /// disable when there is nothing to undo (a save is not undoable, so an empty undo would otherwise
+    /// play a misleading grow-in animation with nothing restored). Mirrors `lastDispatched`: true
+    /// after a discard/skip, false after a save or once an undo has consumed it.
+    @Published private(set) var canUndo: Bool = false
 
     private let obscurer: ImageObscuring
     private let saver: PhotoSaving
@@ -98,6 +103,7 @@ final class ReviewQueue: ObservableObject {
             if let i = items.firstIndex(where: { $0.id == item.id }) { items.remove(at: i) }
             clampIndex()
             lastDispatched = nil
+            canUndo = false                 // a save is not undoable
             return true
         } catch {
             lastError = "Couldn't save this photo. It's still here to try again."
@@ -111,6 +117,7 @@ final class ReviewQueue: ObservableObject {
         let item = items.remove(at: currentIndex)
         clampIndex()
         lastDispatched = (item, .discarded)
+        canUndo = true
     }
 
     /// Move the current item to the back (decide later). `currentIndex` stays put so it now points at
@@ -121,6 +128,7 @@ final class ReviewQueue: ObservableObject {
         items.append(item)
         clampIndex()
         lastDispatched = (item, .skipped)
+        canUndo = true
     }
 
     /// Restore the last discarded/skipped card at the current index and point at it. No-op after a
@@ -146,6 +154,7 @@ final class ReviewQueue: ObservableObject {
             }
         }
         lastDispatched = nil
+        canUndo = false                     // nothing left to undo until the next discard/skip
     }
 
     /// Clamp to a valid index for the current item count. Empty tray -> 0.

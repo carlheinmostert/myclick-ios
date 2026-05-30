@@ -223,6 +223,55 @@ final class ReviewQueueTests: XCTestCase {
         XCTAssertEqual(q.current?.id, c.id)
     }
 
+    // MARK: canUndo observable (CHANGE 2)
+
+    func test_canUndo_falseInitially() {
+        let q = ReviewQueue(obscurer: PassThroughObscurer(), saver: FakeSaver())
+        q.enqueue(item())
+        XCTAssertFalse(q.canUndo)
+    }
+
+    func test_canUndo_trueAfterDiscard() {
+        let q = ReviewQueue(obscurer: PassThroughObscurer(), saver: FakeSaver())
+        q.enqueue(item())
+        q.discard()
+        XCTAssertTrue(q.canUndo)
+    }
+
+    func test_canUndo_trueAfterSkip() {
+        let q = ReviewQueue(obscurer: PassThroughObscurer(), saver: FakeSaver())
+        q.enqueue(item()); q.enqueue(item())
+        q.skip()
+        XCTAssertTrue(q.canUndo)
+    }
+
+    func test_canUndo_falseAfterSave() async {
+        let q = ReviewQueue(obscurer: PassThroughObscurer(), saver: FakeSaver())
+        q.enqueue(item())
+        await q.save()
+        XCTAssertFalse(q.canUndo, "a save is not undoable")
+    }
+
+    func test_canUndo_falseAfterUndoConsumesIt() async {
+        let q = ReviewQueue(obscurer: PassThroughObscurer(), saver: FakeSaver())
+        q.enqueue(item())
+        q.discard()
+        XCTAssertTrue(q.canUndo)
+        await q.undo()
+        XCTAssertFalse(q.canUndo, "the restorable card was consumed by the undo")
+    }
+
+    func test_canUndo_falseAfterSaveFollowingADiscard() async {
+        // A discard makes undo available; a subsequent successful save (of another card) clears it,
+        // because a save is not undoable and must not leave a stale undo target.
+        let q = ReviewQueue(obscurer: PassThroughObscurer(), saver: FakeSaver())
+        q.enqueue(item()); q.enqueue(item())
+        q.discard()
+        XCTAssertTrue(q.canUndo)
+        await q.save()
+        XCTAssertFalse(q.canUndo)
+    }
+
     func test_discardAtIndex_undoRestoresAtIndex() async {
         let q = ReviewQueue(obscurer: PassThroughObscurer(), saver: FakeSaver())
         let a = item(); let b = item(); let c = item()

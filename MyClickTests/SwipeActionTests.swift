@@ -106,4 +106,116 @@ final class SwipeActionTests: XCTestCase {
         XCTAssertEqual(r.lower, 0)
         XCTAssertEqual(r.blend, 0, accuracy: 0.0001)
     }
+
+    // MARK: fit-to-width scrubber layout (CHANGE 1)
+    // A representative iPhone-ish width; the math is width-relative so the exact value is incidental.
+    private let stripW: CGFloat = 390
+
+    func test_thumbWidth_fewItems_capsAtMax() {
+        // 3 items have loads of room -> the fit width would exceed maxThumb, so it clamps to max.
+        let w = ScrubberLayout.thumbWidth(forCount: 3, availableWidth: stripW)
+        XCTAssertEqual(w, ScrubberLayout.maxThumb, accuracy: 0.0001)
+    }
+
+    func test_thumbWidth_manyItems_floorsAtMin() {
+        // 40 items can't all fit at any reasonable size -> clamps to the min so they never vanish.
+        let w = ScrubberLayout.thumbWidth(forCount: 40, availableWidth: stripW)
+        XCTAssertEqual(w, ScrubberLayout.minThumb, accuracy: 0.0001)
+    }
+
+    func test_thumbWidth_shrinksAsCountGrows() {
+        // Monotonic: more items -> thumbs no larger (strictly smaller until the floor is hit).
+        let a = ScrubberLayout.thumbWidth(forCount: 6, availableWidth: stripW)
+        let b = ScrubberLayout.thumbWidth(forCount: 10, availableWidth: stripW)
+        XCTAssertGreaterThan(a, b)
+    }
+
+    func test_thumbWidth_midCount_isWithinBounds() {
+        // An in-between count lands strictly inside [min, max] (neither clamp engaged).
+        let w = ScrubberLayout.thumbWidth(forCount: 9, availableWidth: stripW)
+        XCTAssertGreaterThan(w, ScrubberLayout.minThumb)
+        XCTAssertLessThan(w, ScrubberLayout.maxThumb)
+    }
+
+    func test_thumbWidth_zeroCount_isMax() {
+        XCTAssertEqual(ScrubberLayout.thumbWidth(forCount: 0, availableWidth: stripW), ScrubberLayout.maxThumb, accuracy: 0.0001)
+    }
+
+    func test_layout_neverExceedsAvailableWidth_atHighCount() {
+        // THE off-screen-controls fix: at 40 items the last thumb's CENTRE (and the span of centres)
+        // stays inside the strip's content area, so the row can't shove the side controls off-screen.
+        // The centre-pitch model bounds the span by construction; assert it directly.
+        let n = 40
+        let thumb = ScrubberLayout.thumbWidth(forCount: n, availableWidth: stripW)
+        let lastCentre = ScrubberLayout.centreX(n - 1, count: n, availableWidth: stripW)
+        // Last centre never passes the right inset point.
+        XCTAssertLessThanOrEqual(lastCentre, stripW - ScrubberLayout.edgeInset - thumb / 2 + 0.001)
+        // Centre span is non-negative and bounded by the available content width.
+        let span = lastCentre - ScrubberLayout.centreX(0, count: n, availableWidth: stripW)
+        XCTAssertGreaterThanOrEqual(span, 0)
+        XCTAssertLessThanOrEqual(span, stripW)
+        // Stride compresses but never goes negative.
+        XCTAssertGreaterThanOrEqual(ScrubberLayout.stride(forCount: n, availableWidth: stripW), 0)
+    }
+
+    func test_stride_fewItems_leavesRestingGap() {
+        // With room to spare the centre pitch exceeds the thumb (a real gap between thumbs).
+        let n = 3
+        let thumb = ScrubberLayout.thumbWidth(forCount: n, availableWidth: stripW)
+        XCTAssertGreaterThan(ScrubberLayout.stride(forCount: n, availableWidth: stripW), thumb)
+    }
+
+    func test_stride_singleItem_isZero() {
+        XCTAssertEqual(ScrubberLayout.stride(forCount: 1, availableWidth: stripW), 0, accuracy: 0.0001)
+    }
+
+    func test_index_firstThumb_mapsToZero() {
+        // A touch at the first thumb's centre maps to index 0.
+        let n = 8
+        let x = ScrubberLayout.centreX(0, count: n, availableWidth: stripW)
+        XCTAssertEqual(ScrubberLayout.index(forX: x, count: n, availableWidth: stripW), 0)
+    }
+
+    func test_index_lastThumb_mapsToLastIndex() {
+        let n = 8
+        let x = ScrubberLayout.centreX(n - 1, count: n, availableWidth: stripW)
+        XCTAssertEqual(ScrubberLayout.index(forX: x, count: n, availableWidth: stripW), n - 1)
+    }
+
+    func test_index_clampsLeftOfStrip() {
+        XCTAssertEqual(ScrubberLayout.index(forX: -200, count: 8, availableWidth: stripW), 0)
+    }
+
+    func test_index_clampsRightOfStrip() {
+        XCTAssertEqual(ScrubberLayout.index(forX: 9999, count: 8, availableWidth: stripW), 7)
+    }
+
+    func test_index_minCount_atMaxThumb_mapsCorrectly() {
+        // At a 2-item tray (max thumb), the two centres still map to 0 and 1.
+        let n = 2
+        let thumb = ScrubberLayout.thumbWidth(forCount: n, availableWidth: stripW)
+        XCTAssertEqual(thumb, ScrubberLayout.maxThumb, accuracy: 0.0001)
+        let c0 = ScrubberLayout.centreX(0, count: n, availableWidth: stripW)
+        let c1 = ScrubberLayout.centreX(1, count: n, availableWidth: stripW)
+        XCTAssertEqual(ScrubberLayout.index(forX: c0, count: n, availableWidth: stripW), 0)
+        XCTAssertEqual(ScrubberLayout.index(forX: c1, count: n, availableWidth: stripW), 1)
+    }
+
+    func test_index_singleItem_alwaysZero() {
+        XCTAssertEqual(ScrubberLayout.index(forX: 200, count: 1, availableWidth: stripW), 0)
+    }
+
+    func test_index_minThumbCount_distinctIndicesAcrossStrip() {
+        // At the min-thumb (saturated) regime, sampling left/mid/right gives ascending distinct indices
+        // spanning the WHOLE tray edge-to-edge, confirming the x->index mapping uses the compressed
+        // centre pitch (so the right edge reaches the LAST item, not a mid index).
+        let n = 30
+        let left = ScrubberLayout.index(forX: 0, count: n, availableWidth: stripW)
+        let mid = ScrubberLayout.index(forX: stripW / 2, count: n, availableWidth: stripW)
+        let right = ScrubberLayout.index(forX: stripW, count: n, availableWidth: stripW)
+        XCTAssertEqual(left, 0)
+        XCTAssertEqual(right, n - 1)
+        XCTAssertGreaterThan(mid, left)
+        XCTAssertLessThan(mid, right)
+    }
 }

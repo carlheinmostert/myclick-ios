@@ -31,57 +31,88 @@ struct CardStackBackground: View {
     }
 }
 
-/// Exposé: the bottom carousel, now a SCRUBBER (CHANGE 2). It shows EVERY item still in the tray
-/// (not just the upcoming ones) as 56x56 thumbnails, with the item at `currentIndex` ringed in the
-/// accent colour. Dragging along the strip maps the touch x-position to a thumbnail index and jumps
-/// the big review card to it LIVE (rapid scrub via `onScrub`); a tap jumps too. It does NOT reorder
-/// the tray. Pinned at the very bottom of the screen; Discard floats above it.
+/// Exposé: the bottom carousel, a FIT-TO-WIDTH MAGNIFYING SCRUBBER (CHANGE 1). It shows EVERY item
+/// still in the tray on screen at once — the thumb size shrinks as the count grows (see
+/// `ScrubberLayout.thumbWidth`), so the strip is ALWAYS bounded to the screen width and can never
+/// push the Save/Undo side controls off-screen, even at 20+ items (the bug this fixes). No ScrollView.
+///
+/// While scrubbing, the thumbnail under the finger POPS to a larger, clear preview that lifts above
+/// the strip (a Dock-style fisheye gently scales its 1-2 neighbours too). At rest, the current item
+/// is ringed in `Color.brandAccent`. Dragging maps the touch x to an index via `ScrubberLayout.index`
+/// and jumps the big review card LIVE (`onScrub`); a tap jumps too. It never reorders the tray.
+/// Pinned at the very bottom of the screen; Discard floats above it.
 struct UpcomingStrip: View {
     let items: [ReviewItem]
     let currentIndex: Int
+    let availableWidth: CGFloat          // the strip's usable width (from a GeometryReader in ReviewView)
     let render: (ReviewItem) -> Image?
     let onScrub: (Int) -> Void
 
-    // Thumb geometry — shared by the layout and the x -> index mapping. Device-tunable.
-    private static let thumb: CGFloat = 56
-    private static let spacing: CGFloat = 8
-    private static let edgeInset: CGFloat = 16
-    private var stride: CGFloat { Self.thumb + Self.spacing }
+    /// The index the finger is currently over while scrubbing; nil at rest. Drives the magnified pop.
+    @State private var scrubIndex: Int? = nil
 
-    /// Map a horizontal touch position (in the strip's coordinate space) to a clamped item index.
-    /// The first thumb starts at `edgeInset`; each subsequent one is `stride` further along.
-    private func index(forX x: CGFloat) -> Int {
-        guard !items.isEmpty else { return 0 }
-        let local = x - Self.edgeInset
-        let i = Int((local / stride).rounded(.down))
-        return min(max(0, i), items.count - 1)
+    // The strip's resting height; the popped preview lifts ABOVE this band so it isn't clipped.
+    private static let bandHeight: CGFloat = 64
+    private static let popLift: CGFloat = 56   // how far above the band the focused preview floats
+
+    private var thumb: CGFloat { ScrubberLayout.thumbWidth(forCount: items.count, availableWidth: availableWidth) }
+
+    /// Dock-style scale for the thumb at `i`: the focused one pops biggest; its 1-2 neighbours scale
+    /// with a falloff; everything else rests at 1. Only applies while scrubbing.
+    private func popScale(_ i: Int) -> CGFloat {
+        guard let f = scrubIndex else { return 1 }
+        let d = abs(i - f)
+        switch d {
+        case 0:  return 2.1   // the one under the finger pops to a clear preview
+        case 1:  return 1.45
+        case 2:  return 1.15
+        default: return 1
+        }
     }
 
     var body: some View {
-        // No ScrollView: the scrubber maps absolute touch x to an index, so the strip is a fixed
-        // row. (Long trays clip at the edges; thumb sizing is device-tuned in the morning.)
-        HStack(spacing: Self.spacing) {
+        // CENTRE-positioned layout (no HStack, no ScrollView): each thumb sits at its computed centre
+        // (ScrubberLayout.centreX) so the row is ALWAYS bounded to availableWidth and can never grow
+        // past the screen and shove the Save/Undo side controls off (CHANGE 1 fix). At saturation the
+        // centre pitch falls below the thumb width, so thumbs overlap slightly instead of overflowing.
+        ZStack {
             ForEach(Array(items.enumerated()), id: \.element.id) { i, item in
+                let scale = popScale(i)
+                let isFocused = (scrubIndex ?? currentIndex) == i
+                let cx = ScrubberLayout.centreX(i, count: items.count, availableWidth: availableWidth)
                 render(item)?.resizable().scaledToFill()
-                    .frame(width: Self.thumb, height: Self.thumb)
+                    .frame(width: thumb, height: thumb)
                     .clipShape(RoundedRectangle(cornerRadius: 8))
-                    .opacity(i == currentIndex ? 1 : 0.7)
                     .overlay {
-                        // The current item is ringed in the accent colour.
+                        // At rest the current item is ringed; while scrubbing the focused (popped)
+                        // one is ringed instead so the eye follows the finger.
                         RoundedRectangle(cornerRadius: 8)
-                            .stroke(Color.brandAccent, lineWidth: i == currentIndex ? 3 : 0)
+                            .stroke(Color.brandAccent, lineWidth: isFocused ? 3 : 0)
                     }
+                    .opacity(scrubIndex == nil ? (i == currentIndex ? 1 : 0.7) : (scale > 1 ? 1 : 0.6))
+                    // Magnified focus: the popped thumb scales up from its bottom edge and lifts above
+                    // the band so it reads as a clear floating preview, not a row item that grew.
+                    .scaleEffect(scale, anchor: .bottom)
+                    .zIndex(scale)
+                    // Position the (resting) centre, then lift the popped one above the band.
+                    .position(x: cx, y: Self.bandHeight / 2)
+                    .offset(y: scale > 1 ? -Self.popLift * (scale - 1) / 1.1 : 0)
+                    .animation(.spring(response: 0.22, dampingFraction: 0.75), value: scrubIndex)
             }
-            Spacer(minLength: 0)
         }
-        .padding(.horizontal, Self.edgeInset)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .frame(height: 64)
+        .frame(maxWidth: .infinity)
+        .frame(height: Self.bandHeight)
         .contentShape(Rectangle())
         // Scrub: live jump-to-review as the finger moves; minimumDistance 0 so a tap also jumps.
+        // `scrubIndex` is set on every change (driving the pop) and cleared on release (back to rest).
         .gesture(
             DragGesture(minimumDistance: 0)
-                .onChanged { value in onScrub(index(forX: value.location.x)) }
+                .onChanged { value in
+                    let idx = ScrubberLayout.index(forX: value.location.x, count: items.count, availableWidth: availableWidth)
+                    scrubIndex = idx
+                    onScrub(idx)
+                }
+                .onEnded { _ in scrubIndex = nil }
         )
     }
 }

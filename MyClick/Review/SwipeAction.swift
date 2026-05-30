@@ -36,6 +36,72 @@ func saveDragFold(dragWidth: CGFloat, threshold: CGFloat) -> CGFloat {
     return min(1, -dragWidth / (threshold * 1.3))
 }
 
+/// Geometry for the fit-to-width review SCRUBBER (`UpcomingStrip`, CHANGE 1). The strip shows EVERY
+/// tray item on screen at once (no ScrollView), so the thumb size SHRINKS as the count grows and the
+/// WHOLE row is always bounded to the screen width — that's the fix for the off-screen side-controls
+/// bug. The returned values are pure functions of the count + available width so they can be
+/// unit-tested and shared by the layout and the x->index mapping.
+///
+/// Layout model: thumbs are positioned by their CENTRES, evenly distributed across the strip's
+/// content span (from the first centre at `edgeInset + thumb/2` to the last at
+/// `availableWidth - edgeInset - thumb/2`). The centre-to-centre pitch (`stride`) therefore shrinks
+/// as the count grows; at extreme counts it drops below the (clamped) thumb width so neighbouring
+/// thumbs OVERLAP slightly rather than overflowing the screen. The thumb itself is clamped to
+/// `[minThumb, maxThumb]` so it caps for a few items and never visually vanishes on a long tray.
+enum ScrubberLayout {
+    /// Edge padding on each side of the strip; the first/last thumb CENTRE is inset by `edgeInset +
+    /// thumb/2` from the respective edge.
+    static let edgeInset: CGFloat = 16
+    /// Resting gap between thumbs used to size the thumb when there's plenty of room. Once the strip
+    /// saturates, the centre pitch (`stride`) compresses past this toward overlap.
+    static let spacing: CGFloat = 8
+    /// Floor so thumbs never visually vanish on a long tray, and ceiling so a few items don't balloon.
+    static let minThumb: CGFloat = 22
+    static let maxThumb: CGFloat = 56
+
+    /// The rendered side length of each square thumb. Sized so that — at the resting `spacing` — all
+    /// `count` thumbs would fit the content width, then clamped to `[minThumb, maxThumb]`. As `count`
+    /// grows it shrinks toward `minThumb`; with few items it caps at `maxThumb`.
+    static func thumbWidth(forCount count: Int, availableWidth: CGFloat) -> CGFloat {
+        guard count > 0 else { return maxThumb }
+        let content = availableWidth - 2 * edgeInset - spacing * CGFloat(count - 1)
+        let fit = content / CGFloat(count)
+        return min(maxThumb, max(minThumb, fit))
+    }
+
+    /// The centre-to-centre pitch. The first centre sits at `edgeInset + thumb/2` and the last at
+    /// `availableWidth - edgeInset - thumb/2`; the `count - 1` gaps between them divide that span
+    /// evenly. This NEVER exceeds the strip, because the span itself is bounded by `availableWidth`.
+    /// At saturation the pitch falls below `thumb`, so thumbs overlap a touch (acceptable) instead of
+    /// pushing the row — and the Save/Undo controls — off-screen.
+    static func stride(forCount count: Int, availableWidth: CGFloat) -> CGFloat {
+        guard count > 1 else { return 0 }
+        let thumb = thumbWidth(forCount: count, availableWidth: availableWidth)
+        let span = availableWidth - 2 * edgeInset - thumb   // first-centre ... last-centre distance
+        return max(0, span) / CGFloat(count - 1)
+    }
+
+    /// The x of the CENTRE of thumb `i` in the strip's own coordinate space (origin at its left edge).
+    static func centreX(_ i: Int, count: Int, availableWidth: CGFloat) -> CGFloat {
+        let thumb = thumbWidth(forCount: count, availableWidth: availableWidth)
+        let first = edgeInset + thumb / 2
+        return first + stride(forCount: count, availableWidth: availableWidth) * CGFloat(i)
+    }
+
+    /// Map a horizontal touch position `x` (strip coordinate space) to a clamped item index by
+    /// rounding to the nearest thumb CENTRE — using the SAME stride the layout uses, so the focused
+    /// item is exactly the one the finger is over, edge to edge, at any count.
+    static func index(forX x: CGFloat, count: Int, availableWidth: CGFloat) -> Int {
+        guard count > 0 else { return 0 }
+        let s = stride(forCount: count, availableWidth: availableWidth)
+        guard s > 0 else { return 0 }   // single item (or zero span): always index 0
+        let thumb = thumbWidth(forCount: count, availableWidth: availableWidth)
+        let first = edgeInset + thumb / 2
+        let i = Int(((x - first) / s).rounded())
+        return min(max(0, i), count - 1)
+    }
+}
+
 /// Pick the pre-rendered pixelation level to show during the discard DRAG, and how much to blend
 /// toward the next coarser one (CHANGE 2). Given a normalised progress 0...1 across the drag and the
 /// number of selectable levels (the fine -> standard window: levels 0...stop), returns the lower
