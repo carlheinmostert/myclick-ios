@@ -137,6 +137,12 @@ struct ZoomableImageView: UIViewRepresentable {
         /// True between a triage pan's first reported translation and its end/cancel, so a pinch that
         /// begins mid-drag can cancel the in-flight triage exactly once (without re-cancelling).
         private var triageActive = false
+        /// True only while `update(...)` (reached from `updateUIView`) runs. `layoutForFit`'s
+        /// `setZoomScale(_, animated: false)` can SYNCHRONOUSLY fire `scrollViewDidZoom` -> `publishLive`;
+        /// during a SwiftUI view-update pass a synchronous binding write would be "modifying state during
+        /// view update", so while this flag is set `publishLive` defers like `publish` does. Off the hot
+        /// gesture path the live/deferred distinction is invisible.
+        private var isInViewUpdate = false
 
         private var lastResetToken: Int
         private var lastImageSize: CGSize = .zero
@@ -158,6 +164,10 @@ struct ZoomableImageView: UIViewRepresentable {
             self.parent = parent
             self.doubleTapZoom = doubleTapZoom
             guard let scroll = scrollView, let imageView = imageView else { return }
+            // Guard any SYNCHRONOUS scrollViewDidZoom (from layoutForFit's animated:false setZoomScale)
+            // so its publishLive defers rather than writing the binding during this view-update pass.
+            isInViewUpdate = true
+            defer { isInViewUpdate = false }
 
             let imageChanged = imageView.image?.cgImage !== image
             if imageChanged { imageView.image = UIImage(cgImage: image) }
@@ -195,6 +205,19 @@ struct ZoomableImageView: UIViewRepresentable {
             imageView.frame = CGRect(origin: .zero, size: fit.size)
             scroll.contentSize = fit.size
             centreContent(scroll)
+            syncScrollEnabled(scroll)
+        }
+
+        /// FIT/ZOOM ownership of the single-finger drag (issue C). At fit the scroll view's OWN pan must
+        /// NOT swallow the single-finger drag, or the triage swipe never fires (it does even when the
+        /// content fits the viewport). So we DISABLE the scroll view's pan at fit, leaving the triage
+        /// `UIPanGestureRecognizer` to own the 1-finger drag; the moment the card is zoomed past fit we
+        /// re-enable scrolling so the scroll view pans and the triage pan bails (it already gates on
+        /// `zoomScale <= min`). PINCH is the `pinchGestureRecognizer` + min/max zoom scales — independent
+        /// of `isScrollEnabled` — so zoom still works while scrolling is disabled. Called whenever the
+        /// zoom scale may have crossed the fit threshold (layout, didZoom, didEndZooming).
+        private func syncScrollEnabled(_ scroll: UIScrollView) {
+            scroll.isScrollEnabled = scroll.zoomScale > scroll.minimumZoomScale + 0.001
         }
 
         // MARK: UIScrollViewDelegate
@@ -203,15 +226,17 @@ struct ZoomableImageView: UIViewRepresentable {
 
         func scrollViewDidZoom(_ scrollView: UIScrollView) {
             centreContent(scrollView)
-            publish()
+            syncScrollEnabled(scrollView)   // re-enable scroll-pan the instant the zoom crosses past fit (issue C)
+            publishLive()                   // markers track the LIVE pinch, not a frame behind (issue B)
         }
 
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
-            publish()
+            publishLive()                   // markers track the LIVE pan, not a frame behind (issue B)
         }
 
         func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
-            publish()
+            syncScrollEnabled(scrollView)   // settle the fit/zoom scroll ownership at the end of a pinch (issue C)
+            publishLive()
         }
 
         /// Standard content-inset centring: when the (zoomed) content is smaller than the viewport on
@@ -236,17 +261,39 @@ struct ZoomableImageView: UIViewRepresentable {
                           width: ivFrame.width, height: ivFrame.height)
         }
 
-        /// Publish the live transform to SwiftUI. The overlay reads `imageFrameInCard`; the UI reads
-        /// `zoomScale`. Coalesced through SwiftUI's binding so a no-op publish is cheap.
-        func publish() {
-            guard let scroll = scrollView, let imageView = imageView, lastImageSize.width > 0 else { return }
+        /// The live transform RIGHT NOW (drawn image frame in card space + zoom scale), or nil if the
+        /// view isn't laid out yet.
+        private func currentTransform() -> ScrollTransform? {
+            guard let scroll = scrollView, let imageView = imageView, lastImageSize.width > 0 else { return nil }
             let frame = drawnImageFrameInScroll(scroll, imageView)
-            let t = ScrollTransform(imageFrameInCard: frame, imageSize: lastImageSize, zoomScale: scroll.zoomScale)
-            if t != parent.transform {
-                // Mutate on the next runloop tick to avoid "modifying state during view update" when
-                // publish() is reached synchronously from a layout pass.
+            return ScrollTransform(imageFrameInCard: frame, imageSize: lastImageSize, zoomScale: scroll.zoomScale)
+        }
+
+        /// Publish the transform from a GESTURE-DRIVEN delegate callback (scrollViewDidZoom/Scroll/
+        /// EndZooming), SYNCHRONOUSLY (issue B). These callbacks fire on the main thread DURING the
+        /// user's pinch/pan — NOT inside a SwiftUI view-update pass — so writing the binding straight
+        /// away is safe and, crucially, keeps the marker overlay GLUED to the photo frame-for-frame. The
+        /// old code routed EVERY publish through `DispatchQueue.main.async`, which deferred the write by a
+        /// runloop tick: the overlay then rendered the PREVIOUS frame's transform and the markers visibly
+        /// lagged/floated behind the photo during a pinch. The equality guard still makes a no-op cheap.
+        func publishLive() {
+            guard let t = currentTransform(), t != parent.transform else { return }
+            if isInViewUpdate {
+                // Reached synchronously from a view-update pass (layoutForFit): defer to avoid mutating
+                // SwiftUI state mid-update.
                 DispatchQueue.main.async { [weak self] in self?.parent.transform = t }
+            } else {
+                parent.transform = t
             }
+        }
+
+        /// Publish the transform from a NON-gesture path (the initial `update(...)` reached during
+        /// `updateUIView`). Here a synchronous write WOULD be "modifying state during view update", so it
+        /// is deferred one runloop tick. Used only off the hot gesture path, so the one-tick lag is
+        /// invisible.
+        func publish() {
+            guard let t = currentTransform(), t != parent.transform else { return }
+            DispatchQueue.main.async { [weak self] in self?.parent.transform = t }
         }
 
         @objc func handleDoubleTap(_ gr: UITapGestureRecognizer) {
