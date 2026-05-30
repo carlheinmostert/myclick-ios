@@ -65,3 +65,23 @@ func faceIndex(atDisplayPoint p: CGPoint, imageSize: CGSize, displaySize: CGSize
     }
     return nil
 }
+
+/// On-screen centres of a selected manual ellipse's three handles, placed OFF the dashed circle so a
+/// finger on a handle never covers the ellipse it controls (build 35). All inputs/outputs are in the
+/// SAME (fit / display) space as `rect` — the marker applies these directly with `.position(...)`.
+///
+/// Layout, with `outset` pushing each handle clear of the perimeter:
+///  - move:   top-CENTRE, lifted `outset` above the top edge (drag to reposition the ellipse).
+///  - delete: top-TRAILING corner, pushed out by `outset` on both axes (tap to remove).
+///  - resize: bottom-TRAILING corner, pushed out by `outset` on both axes (drag to resize).
+/// Move sits on the opposite side (top vs bottom-right) from resize so the two drag targets never
+/// coincide. Pure + unit-tested so the placement is verifiable without a running view. `outset` is the
+/// gap from the ellipse edge to each handle CENTRE; the marker passes `handleSize/2 + gap` so the
+/// handle's near edge clears the circle. Device-tunable via that value.
+func manualHandleCenters(rect: CGRect, outset: CGFloat)
+    -> (move: CGPoint, resize: CGPoint, delete: CGPoint) {
+    let move = CGPoint(x: rect.midX, y: rect.minY - outset)
+    let delete = CGPoint(x: rect.maxX + outset, y: rect.minY - outset)
+    let resize = CGPoint(x: rect.maxX + outset, y: rect.maxY + outset)
+    return (move, resize, delete)
+}

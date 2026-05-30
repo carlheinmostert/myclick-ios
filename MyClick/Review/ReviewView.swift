@@ -56,6 +56,11 @@ struct ReviewView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var drag: CGSize = .zero
+    // The currently SELECTED manual ellipse (build 35). Only the selected manual face shows the three
+    // off-circle handles (move / resize / delete); every other manual face renders as a plain dashed
+    // ellipse. A tap on a manual ellipse selects it (see handleTap); a tap on empty space deselects;
+    // deleting clears it so no dangling id survives. Reset to nil whenever the focus card changes.
+    @State private var selectedManualFaceId: UUID?
     // Zoom/pan (build 31): a single transform on the whole card group (image + face markers + manual
     // ellipses) so they stay perfectly aligned at any zoom. `zoom`/`pan` are the committed values;
     // the *InProgress accumulators hold the live magnify/pan deltas so the gesture tracks the finger
@@ -358,11 +363,13 @@ struct ReviewView: View {
                 .frame(width: display.width, height: display.height)
                 .drawingGroup()
                 // face markers. Detected faces show a plain outline (toggle by tapping). MANUAL faces
-                // (the human backstop, step F) get an interactive marker: drag the body to reposition,
-                // drag the corner handle to resize, tap to remove. The manual marker consumes its own
-                // gesture so a drag ON it adjusts the ellipse rather than triaging the card. Kept as a
-                // SEPARATE (non-rasterised) overlay so the dashed markers stay live and interactive
-                // while the image layers are GPU-composited for smooth pan (FIX 4).
+                // (the human backstop, step F) get an interactive marker: TAP the dashed ellipse to
+                // SELECT it (selection routes through the card-level handleTap), which reveals three
+                // OFF-circle handles — move (drag), resize (drag), delete (tap). Only the SELECTED
+                // marker shows handles; the rest are plain dashed ellipses. The handles consume their
+                // own drag/tap so a gesture ON a handle adjusts the ellipse rather than triaging the
+                // card. Kept as a SEPARATE (non-rasterised) overlay so the markers stay live and
+                // interactive while the image layers are GPU-composited for smooth pan (FIX 4).
                 let imageSize = CGSize(width: item.original.width, height: item.original.height)
                 ForEach(item.faces) { face in
                     if face.source == .manual {
@@ -371,8 +378,12 @@ struct ReviewView: View {
                             imageSize: imageSize,
                             display: display,
                             zoom: liveZoom,
+                            isSelected: selectedManualFaceId == face.id,
                             onMove: { rect in queue.updateManualFace(id: face.id, rect: rect) },
-                            onRemove: { queue.removeFace(id: face.id) }
+                            onRemove: {
+                                queue.removeFace(id: face.id)
+                                if selectedManualFaceId == face.id { selectedManualFaceId = nil }
+                            }
                         )
                     } else {
                         let r = faceOverlayRect(faceRect: face.rect, imageSize: imageSize, in: display)
@@ -469,6 +480,7 @@ struct ReviewView: View {
                     drag = .zero; saveFold = 0
                     exitOffset = .zero; exitScale = 1; exitOpacity = 1
                     if !undoInFlight { entryOffset = .zero; entryScale = 1 }
+                    selectedManualFaceId = nil   // a new card starts with nothing selected (build 35)
                 }
             }
         }
@@ -879,16 +891,30 @@ struct ReviewView: View {
         // hit-testing and the image mapping run in fit-space exactly as at zoom 1 (build 31). At fit
         // this is the identity, so behaviour is unchanged when not zoomed.
         let fit = fitPoint(fromCardPoint: location, zoom: liveZoom, pan: livePan, displaySize: display)
-        // A tap that lands on an existing marker toggles it (unchanged). A tap on empty photo area
-        // reverse-detects a missed face there and adds it to the blur set (step F). Manual faces own
-        // an interactive overlay (drag/resize/tap-to-remove), so this empty-area path is only reached
-        // for taps that miss every marker.
+        // Tap routing (build 35). Three cases, in priority order:
+        //  - tap a DETECTED marker -> toggle its hide/show (unchanged).
+        //  - tap a MANUAL ellipse -> SELECT it (reveals the off-circle move/resize/delete handles); a
+        //    selected ellipse is the only one that shows handles. Selection happens HERE (card level),
+        //    not on the marker, so the marker body no longer needs its own tap gesture.
+        //  - tap EMPTY space -> if a manual ellipse is currently selected, DESELECT it (clear the id,
+        //    do NOT add a new ellipse); otherwise reverse-detect a missed face and add a manual ellipse
+        //    (step F). So "tap away" always deselects first; a second tap then adds.
+        let faces = queue.current?.faces ?? []
         if let idx = faceIndex(atDisplayPoint: fit, imageSize: imageSize, displaySize: display,
-                               faces: queue.current?.faces ?? []) {
-            queue.toggleFace(idx)
+                               faces: faces) {
+            if faces[idx].source == .manual {
+                selectedManualFaceId = faces[idx].id       // select, reveal handles
+            } else {
+                queue.toggleFace(idx)                       // detected -> toggle (unchanged)
+            }
             return
         }
-        // Only treat taps inside the drawn photo as add-a-face; ignore letterbox margins.
+        // Empty-space tap: deselect first if something is selected, swallowing this tap.
+        if selectedManualFaceId != nil {
+            selectedManualFaceId = nil
+            return
+        }
+        // Nothing selected: only treat taps inside the drawn photo as add-a-face; ignore letterbox margins.
         let p = imagePoint(fromDisplayPoint: fit, imageSize: imageSize, displaySize: display)
         guard p.x >= 0, p.y >= 0, p.x <= imageSize.width, p.y <= imageSize.height else { return }
         queue.addManualFace(atImagePoint: p)
@@ -899,24 +925,31 @@ private extension CGRect {
     var center: CGPoint { CGPoint(x: midX, y: midY) }
 }
 
-/// Interactive overlay for a MANUAL face (step F): a dashed ellipse the user can drag to reposition,
-/// resize via a corner handle, and tap to remove. Detected faces never use this — their outline is
-/// precise, so only `.manual` faces get move/resize handles. Each gesture is a `.gesture` (not
-/// `.highPriorityGesture` of the whole card), so a drag ON the marker adjusts the ellipse while a
-/// drag on the photo still triages the card.
+/// Overlay for a MANUAL face (step F): a dashed ellipse the human added for a face the machine missed.
+/// Detected faces never use this — their outline is precise, so only `.manual` faces are adjustable.
+///
+/// Interaction model (build 35): the ellipse is FIRST tapped to SELECT it (selection routes through
+/// the card-level `handleTap`, NOT this view — so the body itself takes no hit testing and a tap falls
+/// through to the card). Only when `isSelected` does it reveal three SMALL coral handles placed OFF the
+/// dashed circle (so a finger on a handle never covers the ellipse it controls):
+///  - MOVE   (top-centre, above the ellipse): drag to reposition the ellipse centre.
+///  - DELETE (top-trailing, outside the corner): tap to remove the ellipse.
+///  - RESIZE (bottom-trailing, outside the corner): drag to resize.
+/// `manualHandleCenters` (pure, unit-tested) places the three around the rect. Unselected, the body is
+/// just the dashed ellipse and is non-interactive (the card-level tap selects/deselects it).
 ///
 /// Geometry: the marker renders in FIT-space (from `faceOverlayRect`, inside the card's zoom/pan
-/// transform). Drag/resize translations arrive in SCREEN-space points (a `scaleEffect` on the parent
-/// does not rescale a child gesture's `translation`), so they are divided by `zoom` to convert to
-/// fit-space before being applied — a finger drag of N points then moves the ellipse N screen-points
-/// at any zoom (build 31). On every change the resulting fit-space rect is converted back to IMAGE
-/// coords via `imageRect` and pushed up through `onMove` so the obscured render and the saved blur
-/// stay in sync.
+/// transform). Drag translations arrive in SCREEN-space points (a `scaleEffect` on the parent does NOT
+/// rescale a child gesture's `translation`), so they are divided by `zoom` to convert to fit-space
+/// before being applied — a finger drag of N points then moves/resizes by N screen-points at any zoom
+/// (build 31/35). On commit the resulting fit-space rect is converted back to IMAGE coords via
+/// `imageRect` and pushed up through `onMove` so the obscured render and the saved blur stay in sync.
 private struct ManualFaceMarker: View {
     let face: ReviewFace
     let imageSize: CGSize
     let display: CGSize
     let zoom: CGFloat
+    let isSelected: Bool
     let onMove: (CGRect) -> Void
     let onRemove: () -> Void
 
@@ -926,8 +959,13 @@ private struct ManualFaceMarker: View {
     @State private var moveBy: CGSize = .zero
     @State private var resizeBy: CGSize = .zero
 
-    private static let handleSize: CGFloat = 28   // tap target for the resize corner; device-tunable
+    // Handle sizing / placement — all device-tunable.
+    private static let handleSize: CGFloat = 32   // tap target for each handle button
+    private static let handleGap: CGFloat = 8     // gap from the dashed ellipse edge to a handle's NEAR edge
     private static let minSide: CGFloat = 24      // floor so the ellipse can't be dragged to nothing
+    /// Distance from the ellipse edge to a handle's CENTRE: half the button plus the clearance gap, so
+    /// the handle's near edge sits `handleGap` clear of the dashed circle (no overlap).
+    private static var handleOutset: CGFloat { handleSize / 2 + handleGap }
 
     /// The marker's current fit-space rect = the model rect mapped to fit-space, plus the live drag
     /// deltas converted from screen-space to fit-space (divided by `zoom`).
@@ -943,36 +981,49 @@ private struct ManualFaceMarker: View {
 
     var body: some View {
         let r = displayRect
-        ZStack(alignment: .bottomTrailing) {
-            // The ellipse body: a dashed outline matching the feathered-ellipse blur underneath.
-            Ellipse()
-                .stroke(Color.white.opacity(0.85), style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
-                .background(Ellipse().fill(Color.white.opacity(0.001)))   // hittable interior
-                .frame(width: r.width, height: r.height)
-                .contentShape(Ellipse())
-                .gesture(
-                    DragGesture()
-                        .onChanged { moveBy = $0.translation }
-                        .onEnded { _ in commit() }
-                )
-                .onTapGesture { onRemove() }
+        // The dashed ellipse body: purely visual. It takes NO hit testing so a tap falls through to the
+        // card-level handleTap (which selects/deselects). A selected ellipse reads slightly brighter.
+        let ellipse = Ellipse()
+            .stroke(Color.white.opacity(isSelected ? 1.0 : 0.85),
+                    style: StrokeStyle(lineWidth: isSelected ? 2.5 : 2, dash: [6, 4]))
+            .frame(width: r.width, height: r.height)
+            .position(x: r.midX, y: r.midY)
+            .allowsHitTesting(false)
 
-            // Resize handle at the bottom-trailing corner.
-            Circle()
-                .fill(Color.white.opacity(0.9))
-                .overlay(Image(systemName: "arrow.up.left.and.arrow.down.right")
-                    .font(.system(size: 11, weight: .bold)).foregroundStyle(.black))
-                .frame(width: Self.handleSize, height: Self.handleSize)
-                .contentShape(Circle())
-                .gesture(
-                    DragGesture()
-                        .onChanged { resizeBy = CGSize(width: $0.translation.width, height: $0.translation.height) }
-                        .onEnded { _ in commit() }
-                )
-                .offset(x: Self.handleSize / 2, y: Self.handleSize / 2)
+        ZStack {
+            ellipse
+            if isSelected {
+                let centres = manualHandleCenters(rect: r, outset: Self.handleOutset)
+                // MOVE (top-centre): drag the ellipse centre. Translation /zoom -> fit-space (build 35).
+                handle("arrow.up.and.down.and.arrow.left.and.right", at: centres.move)
+                    .gesture(
+                        DragGesture()
+                            .onChanged { moveBy = $0.translation }
+                            .onEnded { _ in commit() }
+                    )
+                // RESIZE (bottom-trailing, outside the corner): drag to resize.
+                handle("arrow.up.left.and.arrow.down.right", at: centres.resize)
+                    .gesture(
+                        DragGesture()
+                            .onChanged { resizeBy = $0.translation }
+                            .onEnded { _ in commit() }
+                    )
+                // DELETE (top-trailing, outside the corner): tap to remove.
+                handle("trash", at: centres.delete)
+                    .onTapGesture { onRemove() }
+            }
         }
-        .frame(width: r.width, height: r.height)
-        .position(x: r.midX, y: r.midY)
+    }
+
+    /// One small coral circular handle button with an SF Symbol, positioned at `centre` (fit-space).
+    private func handle(_ symbol: String, at centre: CGPoint) -> some View {
+        Circle()
+            .fill(Color.brandAccent)
+            .overlay(Image(systemName: symbol)
+                .font(.system(size: 13, weight: .bold)).foregroundStyle(.white))
+            .frame(width: Self.handleSize, height: Self.handleSize)
+            .contentShape(Circle())
+            .position(x: centre.x, y: centre.y)
     }
 
     /// Convert the live display rect back to image coords, push it up, and zero the live deltas.

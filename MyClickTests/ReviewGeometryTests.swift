@@ -122,6 +122,37 @@ final class ReviewGeometryTests: XCTestCase {
         XCTAssertEqual(back.y, fitIn.y, accuracy: 0.001)
     }
 
+    // MARK: - manualHandleCenters(rect:outset:) — off-circle handle placement (build 35)
+
+    func test_manualHandleCenters_placedOffTheRectPerimeter() {
+        // 100x60 rect at origin (40,40); outset 22 (e.g. 32/2 + 8 -> handle near edge clears the edge).
+        let rect = CGRect(x: 40, y: 40, width: 100, height: 60)
+        let outset: CGFloat = 22
+        let c = manualHandleCenters(rect: rect, outset: outset)
+        // Move: top-centre, lifted `outset` above the top edge.
+        XCTAssertEqual(c.move.x, rect.midX, accuracy: 0.001)
+        XCTAssertEqual(c.move.y, rect.minY - outset, accuracy: 0.001)
+        // Delete: top-trailing corner, pushed out by `outset` on both axes.
+        XCTAssertEqual(c.delete.x, rect.maxX + outset, accuracy: 0.001)
+        XCTAssertEqual(c.delete.y, rect.minY - outset, accuracy: 0.001)
+        // Resize: bottom-trailing corner, pushed out by `outset` on both axes.
+        XCTAssertEqual(c.resize.x, rect.maxX + outset, accuracy: 0.001)
+        XCTAssertEqual(c.resize.y, rect.maxY + outset, accuracy: 0.001)
+    }
+
+    func test_manualHandleCenters_noneOverlapTheEllipse() {
+        // With a positive outset, every handle centre sits OUTSIDE the rect (so the handle never covers
+        // the dashed circle). Move is above the top edge; delete/resize are past the trailing edge.
+        let rect = CGRect(x: 0, y: 0, width: 80, height: 80)
+        let c = manualHandleCenters(rect: rect, outset: 16)
+        XCTAssertFalse(rect.contains(c.move), "move handle must sit off the ellipse")
+        XCTAssertFalse(rect.contains(c.resize), "resize handle must sit off the ellipse")
+        XCTAssertFalse(rect.contains(c.delete), "delete handle must sit off the ellipse")
+        // Move (top) and resize (bottom) are on opposite vertical sides so the two drag targets never
+        // coincide.
+        XCTAssertLessThan(c.move.y, c.resize.y, "move sits above, resize below — drag targets distinct")
+    }
+
     func test_fitPoint_thenImagePoint_composesToImageCoords() {
         // The real pipeline: card-space tap -> fit-space -> image coords, while zoomed.
         // 100x200 image scaledToFit in 100x100 -> scale 0.5, x-offset 25.
