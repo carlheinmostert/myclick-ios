@@ -31,6 +31,25 @@ private struct SkipCenterKey: PreferenceKey {
     }
 }
 
+/// Captures the on-screen centre of the Undo glyph so the restored card can grow OUT of the real
+/// Undo control — the exact mirror of save folding INTO the folder (FIX 3). Mirrors the
+/// folder/trash/skip anchor pattern.
+private struct UndoCenterKey: PreferenceKey {
+    static var defaultValue: Anchor<CGRect>? = nil
+    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
+        value = nextValue() ?? value
+    }
+}
+
+/// Identifies the inputs to the focus card's obscured render (FIX 4). The cache is rebuilt only when
+/// this changes: the item's identity OR its blur set (the rects that feed the SegmentationObscurer).
+/// `blurRects` already captures every face mutation that affects the render — toggle, manual add,
+/// manual move/resize, remove — so a pan/zoom that touches NONE of these keeps the cached image.
+private struct ObscuredCacheKey: Equatable {
+    let id: UUID
+    let blurRects: [CGRect]
+}
+
 struct ReviewView: View {
     @ObservedObject var queue: ReviewQueue
     @ObservedObject var settings: AppSettings
@@ -60,11 +79,20 @@ struct ReviewView: View {
     @State private var committedFeedback: SensoryFeedback = .success
     @State private var shatterImage: CGImage?     // non-nil while the discard animation plays
     @State private var pixLevels: [CGImage] = []   // pre-rendered fine->coarse pixelated copies of the current card (CHANGE 2)
+    // Cached obscured render for the focus card (FIX 4). Computing the feathered SegmentationObscurer
+    // blur is expensive; calling queue.obscured(item) in the card body re-ran it on EVERY pan/zoom
+    // frame, which stuttered. We render it ONCE into `obscuredCache` and reuse it, recomputing only
+    // when the cache key changes — i.e. on item.id change AND whenever the item's blur set changes
+    // (toggle / manual add / manual move-resize / remove, all of which alter `blurRects`).
+    @State private var obscuredCache: CGImage?
+    @State private var obscuredCacheKey: ObscuredCacheKey?
     @State private var discardInitialOffset: CGSize = .zero  // the card's drag at the discard commit, handed to the pour (CHANGE 3)
     @State private var exitOffset: CGSize = .zero // the outgoing card flies here, then the queue mutates
     @State private var exitScale: CGFloat = 1
     @State private var exitOpacity: CGFloat = 1    // outgoing card fades slightly as it recedes (skip-to-back, CHANGE 4)
-    @State private var entryOffset: CGSize = .zero // an INCOMING card flies in from here (undo slide-in, CHANGE 5)
+    @State private var entryOffset: CGSize = .zero // an INCOMING card flies in from here (undo grow-out, FIX 3)
+    @State private var entryScale: CGFloat = 1      // an INCOMING card grows from here (undo: starts small at the Undo glyph, FIX 3)
+    @State private var undoInFlight = false         // true between staging an undo entry and its spring settling; guards the id-reset from clobbering the entry transform (FIX 3)
     @State private var saveFold: CGFloat = 0       // 0 = open card, 1 = folded to a packet. Driven LIVE by a leftward drag and ANIMATED to 1 on commit (CHANGE 1)
     @State private var folderBump = false          // folder target gives a small acknowledging bump on landing
     @State private var trashBump = false           // trash target bumps as the discard pour lands
@@ -77,6 +105,7 @@ struct ReviewView: View {
     @State private var folderCenter: CGPoint = .zero   // live on-screen centre of the folder glyph (CHANGE 1 target)
     @State private var trashCenter: CGPoint = .zero    // live on-screen centre of the trash glyph (CHANGE 2 pour endpoint)
     @State private var skipCenter: CGPoint = .zero     // live on-screen centre of the Skip glyph (CHANGE 2 absorb target)
+    @State private var undoCenter: CGPoint = .zero     // live on-screen centre of the Undo glyph (FIX 3 grow-out origin)
     private let threshold: CGFloat = 90   // tune on device
     private let fluentAfter = 6           // controls quieten once this many cards reviewed
 
@@ -175,7 +204,7 @@ struct ReviewView: View {
                     queue.discard()
                     shatterImage = nil
                     drag = .zero
-                    entryOffset = .zero   // ensure the next card is un-offset after a discard (CHANGE 5)
+                    entryOffset = .zero; entryScale = 1   // ensure the next card is un-offset/un-scaled after a discard (FIX 3)
                     discardInitialOffset = .zero
                     reviewedCount += 1
                     // Trash target bumps as the blocks land in it.
@@ -201,6 +230,12 @@ struct ReviewView: View {
                             .backgroundPreferenceValue(SkipCenterKey.self) { skipAnchor in
                                 let skip = skipAnchor.map { proxy[$0].center } ?? .zero
                                 Color.clear
+                                    .backgroundPreferenceValue(UndoCenterKey.self) { undoAnchor in
+                                        let undo = undoAnchor.map { proxy[$0].center } ?? .zero
+                                        Color.clear
+                                            .onAppear { undoCenter = undo }
+                                            .onChange(of: undo) { _, newValue in undoCenter = newValue }
+                                    }
                                     .onAppear { skipCenter = skip }
                                     .onChange(of: skip) { _, newValue in skipCenter = newValue }
                             }
@@ -262,49 +297,65 @@ struct ReviewView: View {
     private func card(for item: ReviewItem) -> some View {
         GeometryReader { geo in
             let display = geo.size
-            let obscured = queue.obscured(item)
+            // FIX 4: read the CACHED obscured render, NOT queue.obscured(item). The cache is rebuilt
+            // by refreshObscuredCache() only on item.id / blurRects change, so pan/zoom (which
+            // re-evaluate this body every frame) reuse the same image instead of re-running the
+            // feathered blur — the pan is smooth. The cached image looks identical to the live render.
+            let obscured = obscuredCache
             // The card GROUP (obscured image + pixelation preview + every face/manual marker) is built
             // here and gets ONE zoom/pan transform applied below, so the image and all markers stay
             // perfectly aligned at any zoom. The triage offset/fold and the card-level tap/drag
             // gestures wrap the transformed group; the marker gestures live INSIDE the transform so a
             // drag on a marker adjusts it in fit-space (unscaled local space), unaffected by zoom.
             ZStack {
-                if let obscured {
-                    Image(decorative: obscured, scale: 1, orientation: .up)
-                        .resizable().scaledToFit()
-                        .frame(width: display.width, height: display.height)
-                }
-                // Discard pre-pixelation (CHANGE 2): as the card is dragged DOWN the BLOCK SIZE ramps
-                // up FROM finer-than-standard. We pick a level across the fine -> standard window
-                // (indices 0...discardStandardLevel = w/48 ... w/24) from the normalised drag-down
-                // progress and cross-fade the bracketing levels, so the photo reads sharp -> fine
-                // blocks (w/48) -> ... -> standard (w/24) by the time it reaches the discard
-                // threshold. The whole overlay fades in over the first part of the drag (so it still
-                // emerges from the sharp image). On release with .discard, the pour starts from the
-                // SAME standard level at this same offset, so the hand-off is seamless. Only shows
-                // when dragging down (drag.height > 0).
-                if drag.height > 0, !pixLevels.isEmpty {
-                    let amount = discardPixelateAmount(dragHeight: drag.height, threshold: threshold)
-                    let sel = discardDragLevel(progress: amount, stop: ReviewView.discardStandardLevel)
-                    // Lower (current) block size, fading OUT as we blend toward the next coarser one.
-                    if pixLevels.indices.contains(sel.lower) {
-                        Image(decorative: pixLevels[sel.lower], scale: 1, orientation: .up)
+                // The RASTERISED image layers (FIX 4): the cached obscured image plus the discard
+                // pre-pixelation preview, flattened by `.drawingGroup()` into ONE GPU texture so the
+                // zoom/pan transform below just transforms that texture (smooth pan), instead of
+                // re-laying-out the image every frame. The interactive face markers are kept OUT of
+                // this group (separate overlay below) so their drag/tap gestures stay live — a
+                // `.drawingGroup()` flattens its subtree and would freeze marker interactivity.
+                ZStack {
+                    if let obscured {
+                        Image(decorative: obscured, scale: 1, orientation: .up)
                             .resizable().scaledToFit()
                             .frame(width: display.width, height: display.height)
-                            .opacity(amount * (1 - sel.blend))
                     }
-                    // Upper (next coarser) block size, fading IN.
-                    if pixLevels.indices.contains(sel.lower + 1) {
-                        Image(decorative: pixLevels[sel.lower + 1], scale: 1, orientation: .up)
-                            .resizable().scaledToFit()
-                            .frame(width: display.width, height: display.height)
-                            .opacity(amount * sel.blend)
+                    // Discard pre-pixelation (CHANGE 2): as the card is dragged DOWN the BLOCK SIZE ramps
+                    // up FROM finer-than-standard. We pick a level across the fine -> standard window
+                    // (indices 0...discardStandardLevel = w/48 ... w/24) from the normalised drag-down
+                    // progress and cross-fade the bracketing levels, so the photo reads sharp -> fine
+                    // blocks (w/48) -> ... -> standard (w/24) by the time it reaches the discard
+                    // threshold. The whole overlay fades in over the first part of the drag (so it still
+                    // emerges from the sharp image). On release with .discard, the pour starts from the
+                    // SAME standard level at this same offset, so the hand-off is seamless. Only shows
+                    // when dragging down (drag.height > 0).
+                    if drag.height > 0, !pixLevels.isEmpty {
+                        let amount = discardPixelateAmount(dragHeight: drag.height, threshold: threshold)
+                        let sel = discardDragLevel(progress: amount, stop: ReviewView.discardStandardLevel)
+                        // Lower (current) block size, fading OUT as we blend toward the next coarser one.
+                        if pixLevels.indices.contains(sel.lower) {
+                            Image(decorative: pixLevels[sel.lower], scale: 1, orientation: .up)
+                                .resizable().scaledToFit()
+                                .frame(width: display.width, height: display.height)
+                                .opacity(amount * (1 - sel.blend))
+                        }
+                        // Upper (next coarser) block size, fading IN.
+                        if pixLevels.indices.contains(sel.lower + 1) {
+                            Image(decorative: pixLevels[sel.lower + 1], scale: 1, orientation: .up)
+                                .resizable().scaledToFit()
+                                .frame(width: display.width, height: display.height)
+                                .opacity(amount * sel.blend)
+                        }
                     }
                 }
+                .frame(width: display.width, height: display.height)
+                .drawingGroup()
                 // face markers. Detected faces show a plain outline (toggle by tapping). MANUAL faces
                 // (the human backstop, step F) get an interactive marker: drag the body to reposition,
                 // drag the corner handle to resize, tap to remove. The manual marker consumes its own
-                // gesture so a drag ON it adjusts the ellipse rather than triaging the card.
+                // gesture so a drag ON it adjusts the ellipse rather than triaging the card. Kept as a
+                // SEPARATE (non-rasterised) overlay so the dashed markers stay live and interactive
+                // while the image layers are GPU-composited for smooth pan (FIX 4).
                 let imageSize = CGSize(width: item.original.width, height: item.original.height)
                 ForEach(item.faces) { face in
                     if face.source == .manual {
@@ -348,6 +399,10 @@ struct ReviewView: View {
             .offset(x: drag.width + exitOffset.width + entryOffset.width,
                     y: drag.height + exitOffset.height + entryOffset.height)
             .scaleEffect(exitScale)
+            // Undo entry (FIX 3): a restored card STARTS small (entryScale ~0.1) and offset at the Undo
+            // glyph, then springs to full scale + centre (entryScale -> 1, entryOffset -> .zero) — the
+            // mirror of save folding INTO the folder. Identity (1) for every non-undo card.
+            .scaleEffect(entryScale, anchor: .center)
             .opacity(exitOpacity)
             .rotationEffect(.degrees(drag.width < 0 ? 0 : Double(drag.width / 20)))
             // Double-tap toggles fit <-> zoom centred on the tap (declared with higher count so it
@@ -374,25 +429,39 @@ struct ReviewView: View {
                                     display: display)
                 )
             )
-            .onAppear { cardSize = display; renderPixPreview(for: item) }
+            .onAppear { cardSize = display; renderPixPreview(for: item); refreshObscuredCache(for: item) }
             .onChange(of: display) { _, newValue in cardSize = newValue }
+            // Rebuild the cached obscured render whenever the item's blur set changes (FIX 4): a toggle,
+            // a manual add, a manual move/resize, or a remove all change `blurRects`, which is exactly
+            // what feeds the SegmentationObscurer. Pan/zoom touch none of these, so the cache survives.
+            .onChange(of: item.blurRects) { _, _ in refreshObscuredCache(for: item) }
             // Re-render the pixelated discard preview whenever the front item changes, so the
             // drag-down preview and the seamless pour always use the current card's pixels (CHANGE 3).
             // Also reset zoom/pan so each new card starts at fit (a leftover zoom would hide the next
             // photo's framing and re-suspend triage) (build 31).
             .onChange(of: item.id) { _, _ in
                 renderPixPreview(for: item)
+                refreshObscuredCache(for: item)   // rebuild the cache for the new card (FIX 4)
                 // Reset the FULL transform set, with animation disabled, so a card reached by ANY
                 // path starts clean (FIX 1). The scrubber (UpcomingStrip.onScrub -> queue.jumpTo)
                 // changes the current card WITHOUT going through commit's completion resets, so a
                 // mid-animation drag / fold / exit could otherwise bleed onto the scrubbed-to card
                 // (folded / tilted / pre-pixelated). Resetting zoom/pan here too keeps a leftover
                 // zoom from hiding the next photo's framing and re-suspending triage (build 31).
+                //
+                // CRITICAL (FIX 3): `queue.undo()` ALSO changes `item.id`, which fires this handler.
+                // It MUST NOT clobber the undo's entry transform (entryOffset/entryScale), or the
+                // restored card snaps to centre and the grow-out never plays. So while an undo entry
+                // is in flight (`undoInFlight`) we reset everything EXCEPT the entry transform; the
+                // undo branch owns entryOffset/entryScale and animates them to identity itself. Every
+                // other path resets the entry transform too, so a normal card is never left scaled or
+                // offset.
                 var t = Transaction(); t.disablesAnimations = true
                 withTransaction(t) {
                     zoom = 1; pan = .zero; magnifyInProgress = 1; panInProgress = .zero
                     drag = .zero; saveFold = 0
-                    exitOffset = .zero; exitScale = 1; exitOpacity = 1; entryOffset = .zero
+                    exitOffset = .zero; exitScale = 1; exitOpacity = 1
+                    if !undoInFlight { entryOffset = .zero; entryScale = 1 }
                 }
             }
         }
@@ -406,6 +475,18 @@ struct ReviewView: View {
     /// the pour starts at the standard level (seamless, no density pop) and cross-fades through the
     /// coarser tail (w/24 -> w/13 -> w/7) as it nears the trash, so blockiness keeps increasing into
     /// the bin. No Core Image work at release (CHANGE 2).
+    /// Rebuild the cached obscured render for the focus card (FIX 4), but ONLY when its inputs have
+    /// actually changed — the item identity or its blur set. The card body reads `obscuredCache`
+    /// every frame (including every pan/zoom frame); without this cache that body re-ran the expensive
+    /// feathered SegmentationObscurer blur per frame and the pan stuttered. Guarding on the key keeps
+    /// the heavy render off the hot path: a redundant call (same id + same blurRects) is a no-op.
+    private func refreshObscuredCache(for item: ReviewItem) {
+        let key = ObscuredCacheKey(id: item.id, blurRects: item.blurRects)
+        guard key != obscuredCacheKey else { return }   // inputs unchanged: keep the cached image
+        obscuredCache = queue.obscured(item)
+        obscuredCacheKey = key
+    }
+
     private func renderPixPreview(for item: ReviewItem) {
         guard let obscured = queue.obscured(item) else { pixLevels = []; return }
         let w = CGFloat(obscured.width)
@@ -472,6 +553,8 @@ struct ReviewView: View {
                 directionControl("arrow.uturn.backward", "Undo", controlAccent, .undo)
                     .scaleEffect(undoBump ? 1.18 : 1)
                     .animation(.spring(response: 0.25, dampingFraction: 0.5), value: undoBump)
+                    // Publish this glyph's bounds so the restored card grows OUT of it (FIX 3 mirror of save).
+                    .anchorPreference(key: UndoCenterKey.self, value: .bounds) { $0 }
                     .padding(.trailing, 12)
             }
         }
@@ -636,7 +719,7 @@ struct ReviewView: View {
                     let ok = await queue.save()
                     guard generation == commitGeneration else { return }
                     var reset = Transaction(); reset.disablesAnimations = true
-                    withTransaction(reset) { saveFold = 0; exitOffset = .zero; entryOffset = .zero; drag = .zero }
+                    withTransaction(reset) { saveFold = 0; exitOffset = .zero; entryOffset = .zero; entryScale = 1; drag = .zero }
                     if ok {
                         reviewedCount += 1
                         folderBump = true
@@ -682,27 +765,46 @@ struct ReviewView: View {
                 queue.skip()
                 reviewedCount += 1
                 var reset = Transaction(); reset.disablesAnimations = true
-                withTransaction(reset) { exitOffset = .zero; exitScale = 1; exitOpacity = 1; entryOffset = .zero; drag = .zero; saveFold = 0 }
+                withTransaction(reset) { exitOffset = .zero; exitScale = 1; exitOpacity = 1; entryOffset = .zero; entryScale = 1; drag = .zero; saveFold = 0 }
                 skipBump = true
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { skipBump = false }
             }
         case .undo:
             fireCommit(.selection)
-            // Rewind (CHANGE 5): the previously-acted card slides back IN from the right edge and
-            // settles as the current card; the Undo control bumps. queue.undo() is async on a
-            // @MainActor type, so keep all state mutations on the main actor. Start the restored card
-            // off-screen right (no animation), then spring it in to .zero. Reset the exit triplet
-            // too so a half-played exit (skip shrink/fade) doesn't bleed onto the restored card
-            // (FIX 5).
+            // Rewind (FIX 3): the previously-acted card grows OUT of the Undo glyph and settles as the
+            // current card — the exact MIRROR of save folding INTO the folder (save shrinks toward the
+            // folder; undo grows out of the Undo glyph). The Undo control bumps.
+            //
+            // ROOT CAUSE of the old "card just appears, no animation": `queue.undo()` changes
+            // `current`, so `item.id` changes, which fires `card`'s `.onChange(of: item.id)` reset.
+            // That reset (animations disabled) set `entryOffset = .zero`, clobbering the entry start
+            // state before the spring could play. FIX: (1) flag `undoInFlight` so the id-reset leaves
+            // the entry transform alone, and (2) stage the start state then animate to identity on the
+            // NEXT runloop tick (DispatchQueue.main.async), so the spring runs AFTER the id-change
+            // reset has settled rather than racing it. queue.undo() is async on a @MainActor type, so
+            // keep all state mutations on the main actor.
+            undoInFlight = true
             Task { @MainActor in
-                await queue.undo()                       // restores the previous item as current
+                await queue.undo()                       // restores the previous item as current (changes item.id)
+                // Start the restored card SMALL and offset AT the Undo glyph (mirror of the save fold
+                // origin), no animation. The id-change reset that this undo just triggered skips the
+                // entry transform because undoInFlight is set.
+                let origin = undoTravel()
                 var snap = Transaction(); snap.disablesAnimations = true
                 withTransaction(snap) {
-                    entryOffset = CGSize(width: rootSize.width, height: 0)   // start off-screen right
+                    entryOffset = origin
+                    entryScale = 0.1                     // grows from a small packet at the glyph
                     drag = .zero
                     exitOffset = .zero; exitScale = 1; exitOpacity = 1
                 }
-                withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { entryOffset = .zero; saveFold = 0 } // slide in; clear any partial fold
+                // Animate to identity on the NEXT tick, after the id-reset has settled (FIX 3).
+                DispatchQueue.main.async {
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                        entryOffset = .zero; entryScale = 1; saveFold = 0   // grow to full scale + centre; clear any partial fold
+                    } completion: {
+                        undoInFlight = false
+                    }
+                }
                 undoBump = true
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { undoBump = false }
             }
@@ -734,6 +836,18 @@ struct ReviewView: View {
         let rootCenter = CGPoint(x: rootSize.width / 2, y: rootSize.height / 2)
         return CGSize(width: skipCenter.x - rootCenter.x,
                       height: skipCenter.y - rootCenter.y)
+    }
+
+    /// The offset that places a RESTORED card's centre at the real Undo glyph, so it grows OUT of the
+    /// control — the mirror of `folderTravel()` (FIX 3). Falls back to a rightward slide if the anchor
+    /// hasn't resolved yet, so the undo never grows from (0,0).
+    private func undoTravel() -> CGSize {
+        guard undoCenter != .zero else {
+            return CGSize(width: rootSize.width * 0.42, height: 0)
+        }
+        let rootCenter = CGPoint(x: rootSize.width / 2, y: rootSize.height / 2)
+        return CGSize(width: undoCenter.x - rootCenter.x,
+                      height: undoCenter.y - rootCenter.y)
     }
 
     /// Set the flavour then bump the tick so the commit `.sensoryFeedback` fires once.

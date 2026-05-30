@@ -51,6 +51,11 @@ struct DiscardShatter: View {
     let standardLevel: Int
     let onComplete: () -> Void
 
+    /// How far the pouring group shrinks INTO the bin (FIX 2). At 0.9 the group ends at ~0.1 scale,
+    /// so it gets progressively much smaller the closer it gets to the trash — the discard mirror of
+    /// the save folding small into the folder. Device-tunable.
+    static let shrinkDepth: CGFloat = 0.9
+
     // The pour: from the release offset down to the trash, shrinking + fading, coarsening.
     @State private var dissolveProgress: CGFloat = 0
 
@@ -100,7 +105,10 @@ struct DiscardShatter: View {
             .frame(width: displaySize.width, height: displaySize.height)
             // Pour group transforms. At dissolveProgress 0 the group sits at initialOffset (exactly
             // matching the released card); at 1 it has slid onto the trash, shrunk and faded.
-            .scaleEffect(1 - dissolveProgress * 0.7)
+            // `shrinkDepth` is how far the group shrinks INTO the bin: at 0.9 it ends at ~0.1 scale,
+            // so the photo gets progressively MUCH smaller as it pours into the trash — the discard
+            // mirror of the save folding small into the folder (FIX 2). Device-tunable.
+            .scaleEffect(1 - dissolveProgress * Self.shrinkDepth)
             .offset(x: initialOffset.width + pourDX * dissolveProgress,
                     y: initialOffset.height + pourDY * dissolveProgress)
             .opacity(1 - dissolveProgress * 0.9)
