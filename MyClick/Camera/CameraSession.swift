@@ -3,6 +3,7 @@ import CoreImage
 import CoreGraphics
 import ImageIO
 import QuartzCore
+import UIKit
 
 protocol CameraSessionDelegate: AnyObject {
     /// Throttled live frames for the viewfinder loop (delivered on a background queue).
@@ -21,11 +22,11 @@ final class CameraSession: NSObject {
     private(set) var position: AVCaptureDevice.Position
     private var videoInput: AVCaptureDeviceInput?
 
-    /// iOS 17 horizon-level rotation source. Reflects the live PHYSICAL device orientation; we read
-    /// `videoRotationAngleForHorizonLevelCapture` off it at frame/capture time to choose the upright
-    /// `CGImagePropertyOrientation`. Rebuilt whenever the device input changes (configure / switch).
-    /// Available unconditionally — deployment target is iOS 17.
-    private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
+    /// Cached window-scene interface orientation, used to choose the upright
+    /// `CGImagePropertyOrientation`. Updated on the MAIN thread (configure + device-orientation
+    /// notifications) and read on the camera background `queue`, so all access goes through the lock.
+    private let orientationLock = NSLock()
+    private var cachedInterfaceOrientation: UIInterfaceOrientation = .portrait
 
     // Throttle detection to ~18fps regardless of camera frame rate.
     private var lastFrameTime: CFTimeInterval = 0
@@ -37,6 +38,16 @@ final class CameraSession: NSObject {
     }
 
     func configure() {
+        // configure() is called from SwiftUI .onAppear on the main thread. Start watching the
+        // device orientation and seed the cache with the current interface orientation.
+        UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(interfaceOrientationDidChange),
+            name: UIDevice.orientationDidChangeNotification,
+            object: nil)
+        refreshInterfaceOrientation()
+
         session.beginConfiguration()
         session.sessionPreset = .photo
         addInput(for: position)
@@ -44,6 +55,24 @@ final class CameraSession: NSObject {
         if session.canAddOutput(videoOutput) { session.addOutput(videoOutput) }
         if session.canAddOutput(photoOutput) { session.addOutput(photoOutput) }
         session.commitConfiguration()
+    }
+
+    /// Notification handler for device-orientation changes. Posted on the main thread.
+    @objc private func interfaceOrientationDidChange() { refreshInterfaceOrientation() }
+
+    /// Reads the window-scene interface orientation and stores it under the lock. The scene read
+    /// touches `UIApplication`, which is main-thread-only — hop to main if we're not already there.
+    private func refreshInterfaceOrientation() {
+        if Thread.isMainThread {
+            let io = UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .first?.interfaceOrientation ?? .portrait
+            orientationLock.lock()
+            cachedInterfaceOrientation = io
+            orientationLock.unlock()
+        } else {
+            DispatchQueue.main.async { [weak self] in self?.refreshInterfaceOrientation() }
+        }
     }
 
     /// Flip between the rear (photograph others) and front (selfie) cameras.
@@ -63,13 +92,18 @@ final class CameraSession: NSObject {
               session.canAddInput(input) else { return }
         session.addInput(input)
         videoInput = input
-        // (Re)build the rotation coordinator for the now-active device. Covers both the initial
-        // configure() and switchCamera(); previewLayer is nil because we rotate the image ourselves.
-        rotationCoordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: nil)
     }
 
     func start() { queue.async { if !self.session.isRunning { self.session.startRunning() } } }
-    func stop()  { queue.async { if self.session.isRunning { self.session.stopRunning() } } }
+    func stop()  {
+        queue.async { if self.session.isRunning { self.session.stopRunning() } }
+        NotificationCenter.default.removeObserver(self, name: UIDevice.orientationDidChangeNotification, object: nil)
+        UIDevice.current.endGeneratingDeviceOrientationNotifications()
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
 
     /// Full-resolution capture; hands the in-memory frame to the completion. Never writes to disk.
     /// Each capture gets a fresh settings object; its uniqueID keys its completion so rapid-fire
@@ -82,49 +116,39 @@ final class CameraSession: NSObject {
         }
     }
 
-    /// Orientation that makes the captured frame upright for the CURRENT physical device
-    /// orientation. Setting rotation on the connection proved unreliable for the video-data output,
-    /// so we rotate the IMAGE deterministically via `.oriented(...)` and only let the CHOSEN
-    /// orientation depend on the live device orientation.
-    ///
-    /// We read the angle from the iOS 17 RotationCoordinator's
-    /// `videoRotationAngleForHorizonLevelCapture` (one of 0/90/180/270). This reflects the live
-    /// physical orientation and is documented as cheap + safe to read from any thread, so reading it
-    /// on the camera queue (the sample-buffer delegate / photo callback both run there) is queue-safe.
+    /// Orientation that makes the captured frame upright for the CURRENT interface orientation.
+    /// Setting rotation on the connection proved unreliable for the video-data output, so we rotate
+    /// the IMAGE deterministically via `.oriented(...)` and only let the CHOSEN orientation depend on
+    /// the cached window-scene interface orientation. Reads the cache under the lock so it is safe to
+    /// call on the camera `queue` (the sample-buffer delegate / photo callback both run there).
     private func uprightOrientation() -> CGImagePropertyOrientation {
-        let angle = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture ?? 90
-        return Self.orientation(forCaptureAngle: angle, position: position)
+        orientationLock.lock()
+        let io = cachedInterfaceOrientation
+        orientationLock.unlock()
+        return Self.orientation(for: io, position: position)
     }
 
-    /// Maps the RotationCoordinator capture angle (0/90/180/270) + camera position to the
-    /// `CGImagePropertyOrientation` passed to `.oriented(...)`.
-    ///
-    /// PORTRAIT IS THE ANCHOR (correct-by-construction): for the back camera, portrait corresponds to
-    /// a capture angle of 90deg and MUST yield `.right`; the front camera yields the mirrored
-    /// `.leftMirrored`. These are byte-for-byte today's values — no portrait regression. The two
-    /// landscape rows are the corresponding 90deg steps (front = mirrored variant).
-    ///
-    /// DEVICE-TUNABLE: only PORTRAIT (90deg) is guaranteed. The 0deg / 270deg (landscape) rows are
-    /// derived geometrically but unverifiable in the simulator (no camera). Carl holds the phone in
-    /// each landscape and confirms; if a landscape comes out rotated, flip that single row. The 180deg
-    /// (upside-down) row is unreachable from the UI (portrait + both landscapes only) — kept as a sane
-    /// upright fallback so a stray report never crashes or rotates wildly.
-    static func orientation(forCaptureAngle angle: CGFloat,
+    /// Maps the window-scene interface orientation + camera position to the
+    /// `CGImagePropertyOrientation` passed to `.oriented(...)`. Pure — no device state — so it is
+    /// unit-testable, which is exactly the regression guard build 48 lacked.
+    static func orientation(for interfaceOrientation: UIInterfaceOrientation,
                             position: AVCaptureDevice.Position) -> CGImagePropertyOrientation {
-        // Normalise to the nearest of {0, 90, 180, 270}.
-        let step = (Int((angle / 90).rounded()) % 4 + 4) % 4   // 0,1,2,3
-        switch (step, position == .front) {
-        // ANCHOR — portrait (90deg). Today's values; do not change.
-        case (1, false): return .right          // back,  portrait
-        case (1, true):  return .leftMirrored   // front, portrait
-        // DEVICE-TUNABLE — landscape (0deg). Home button / Lightning port on the RIGHT.
-        case (0, false): return .up
-        case (0, true):  return .upMirrored
-        // DEVICE-TUNABLE — landscape (270deg). Home button / Lightning port on the LEFT.
-        case (3, false): return .down
-        case (3, true):  return .downMirrored
-        // FALLBACK — upside-down (180deg) is not an allowed UI orientation; treat as portrait.
-        default:         return position == .front ? .leftMirrored : .right
+        let front = (position == .front)
+        switch interfaceOrientation {
+        // PORTRAIT — PROVEN, correct-by-construction (the original hard-coded values). Do not change.
+        case .portrait:
+            return front ? .leftMirrored : .right
+        // LANDSCAPE — DEVICE-TUNABLE (unverifiable in the simulator; Carl confirms on device and
+        // flips a single row if a landscape comes out rotated).
+        case .landscapeLeft:
+            return front ? .downMirrored : .down
+        case .landscapeRight:
+            return front ? .upMirrored : .up
+        // Upside-down is not an allowed UI orientation; unknown -> safe portrait fallback.
+        case .portraitUpsideDown:
+            return front ? .rightMirrored : .left
+        default:
+            return front ? .leftMirrored : .right
         }
     }
 
