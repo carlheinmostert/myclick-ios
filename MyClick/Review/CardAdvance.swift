@@ -1,5 +1,76 @@
 // MyClick/Review/CardAdvance.swift
 import SwiftUI
+import CoreGraphics
+
+/// A small, in-memory cache of obscured THUMBNAILS for the Exposé scrubber strip + its floating
+/// preview (FIX 1: scrubber lag). The expensive feathered `SegmentationObscurer` blur (via
+/// `queue.obscured`) was being re-run for EVERY thumbnail on EVERY scrub frame, which dropped frames
+/// and made the floating preview trail the finger by ~3 photos. This caches the rendered, DOWNSCALED
+/// thumbnail keyed by item id + its blur set (the exact inputs to the obscured render — see
+/// `ObscuredCacheKey` in ReviewView), so a scrub frame is pure already-rendered image moves with NO
+/// Core Image work. Mirrors the build-33 obscured-cache pattern, just downscaled and keyed per item.
+///
+/// A class (reference type) so SwiftUI body re-evaluations during the drag don't rebuild the store;
+/// the strip holds ONE via `@StateObject`. Entries are dropped for items no longer in the tray so the
+/// cache can't grow unbounded across a long review session.
+final class ScrubThumbnailCache {
+    /// Cache identity for one thumbnail: the item, plus its blur set (a toggle / manual add / move /
+    /// remove changes `blurRects` and must invalidate the cached image; a pure scrub does not).
+    private struct Key: Equatable {
+        let id: UUID
+        let blurRects: [CGRect]
+    }
+    private var images: [UUID: (key: Key, image: Image)] = [:]
+
+    /// Longest side of the cached thumbnail bitmap. The strip thumbs are ~56pt and the floating
+    /// preview ~120pt at up to ~3x screen scale, so ~360px is plenty and keeps each entry tiny.
+    private static let maxDimension = 360
+
+    /// The cached obscured thumbnail for `item`, rendering (and caching) it once on a miss. `render`
+    /// supplies the full-res obscured CGImage (i.e. `queue.obscured`); it is called ONLY on a miss —
+    /// never per scrub frame once warm. Returns nil only if the obscured render itself fails.
+    func thumbnail(for item: ReviewItem, render: (ReviewItem) -> CGImage?) -> Image? {
+        let key = Key(id: item.id, blurRects: item.blurRects)
+        if let hit = images[item.id], hit.key == key { return hit.image }
+        guard let full = render(item) else { return nil }
+        let thumb = Self.downscale(full, maxDimension: Self.maxDimension)
+        let image = Image(decorative: thumb, scale: 1, orientation: .up)
+        images[item.id] = (key, image)
+        return image
+    }
+
+    /// Drop cached entries for items no longer present, so the cache tracks the live tray.
+    func prune(toItemIDs ids: Set<UUID>) {
+        images = images.filter { ids.contains($0.key) }
+    }
+
+    /// Downscale so the longest side is at most `maxDimension`, preserving aspect. Returns the
+    /// original if it is already small enough or if the downscale context can't be made (the strip
+    /// then renders the full image — correct, just heavier; never wrong).
+    private static func downscale(_ image: CGImage, maxDimension: Int) -> CGImage {
+        let w = image.width, h = image.height
+        let longest = max(w, h)
+        guard longest > maxDimension, longest > 0 else { return image }
+        let scale = CGFloat(maxDimension) / CGFloat(longest)
+        let tw = max(1, Int((CGFloat(w) * scale).rounded()))
+        let th = max(1, Int((CGFloat(h) * scale).rounded()))
+        guard let ctx = CGContext(
+            data: nil, width: tw, height: th, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return image }
+        ctx.interpolationQuality = .low   // a thumbnail; speed over fidelity
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: tw, height: th))
+        return ctx.makeImage() ?? image
+    }
+}
+
+/// `@StateObject` holder for the `ScrubThumbnailCache` (FIX 1). The cache itself is a pure store that
+/// never publishes (re-rendering during a scrub is driven by `scrubIndex`/`scrubX` @State, not by the
+/// cache), so this box exists only to give the strip a single, body-stable instance via `@StateObject`
+/// — it deliberately sends NO `objectWillChange`, so filling the cache never forces a re-render.
+final class ScrubThumbnailCacheBox: ObservableObject {
+    let cache = ScrubThumbnailCache()
+}
 
 /// The behind-the-card treatment. Deck shows receding dimmed cards behind the focus card; Exposé
 /// puts nothing here (its scrubber lives in ReviewView via `UpcomingStrip`, so the photo can never
@@ -44,17 +115,35 @@ struct CardStackBackground: View {
 /// their resting FIT size (no scale-up, no fisheye); at rest the current item is ringed in
 /// `Color.brandAccent`. The preview disappears on drag end.
 ///
-/// Dragging maps the touch x to an index via `ScrubberLayout.index` and jumps the big review card LIVE
-/// (`onScrub`); a tap jumps too. It never reorders the tray. Pinned at the very bottom of the screen;
-/// Discard floats above it.
+/// FIX 1 (scrubber lag) — DECOUPLE the live preview from the heavy current-card swap:
+///  - Both the strip thumbs AND the floating preview render from `ScrubThumbnailCache` (cached,
+///    downscaled obscured thumbnails keyed by item id + blur set). A scrub frame is therefore pure
+///    already-rendered image moves — NO `SegmentationObscurer` / Core Image work per frame.
+///  - During the drag we DO NOT call `onScrub` (which would `queue.jumpTo` and swap the expensive
+///    current card every frame, dropping frames so the preview trailed ~3 photos behind the finger).
+///    We only track a LOCAL `scrubIndex`/`scrubX` and float the cheap cached preview 1:1 with the
+///    finger (instant).
+///  - We COMMIT `onScrub(scrubIndex)` ONCE, on drag END (finger up) — so the heavy card swap happens
+///    a single time, not per frame. A tap (minimumDistance 0, no movement) sets `scrubIndex` in its
+///    one `onChanged` and commits the same way on release, so a tap still jumps.
+/// Net: the preview keeps up with the finger; the big card jumps once on release. It never reorders
+/// the tray. Pinned at the very bottom of the screen; Discard floats above it.
 struct UpcomingStrip: View {
     let items: [ReviewItem]
     let currentIndex: Int
     let availableWidth: CGFloat          // the strip's usable width (from a GeometryReader in ReviewView)
-    let render: (ReviewItem) -> Image?
+    /// Supplies the full-res obscured CGImage for an item (i.e. `queue.obscured`). Called ONLY on a
+    /// thumbnail-cache miss (item first seen, or its blur set changed) — never per scrub frame.
+    let obscured: (ReviewItem) -> CGImage?
     let onScrub: (Int) -> Void
 
-    /// The index the finger is currently over while scrubbing; nil at rest. Drives the floating preview.
+    /// Downscaled obscured-thumbnail cache shared by the strip thumbs and the floating preview, so
+    /// neither re-runs the feathered blur during a scrub (FIX 1). Owned here so it survives body
+    /// re-evaluations through the drag.
+    @StateObject private var thumbnails = ScrubThumbnailCacheBox()
+
+    /// The index the finger is currently over while scrubbing; nil at rest. Drives the floating
+    /// preview AND is the value committed (once) to `onScrub` on drag end (FIX 1).
     @State private var scrubIndex: Int? = nil
     /// The finger's live x (strip coordinate space) while scrubbing; positions the floating preview.
     @State private var scrubX: CGFloat = 0
@@ -69,6 +158,13 @@ struct UpcomingStrip: View {
 
     private var thumb: CGFloat { ScrubberLayout.thumbWidth(forCount: items.count, availableWidth: availableWidth) }
 
+    /// The cached obscured thumbnail for `item` (FIX 1). On a miss it renders once via `obscured`
+    /// then caches the downscaled result; on a hit (the common case during a scrub) it is a dictionary
+    /// lookup with zero Core Image work.
+    private func thumbImage(_ item: ReviewItem) -> Image? {
+        thumbnails.cache.thumbnail(for: item, render: obscured)
+    }
+
     var body: some View {
         // CENTRE-positioned layout (no HStack, no ScrollView): each thumb sits at its computed centre
         // (ScrubberLayout.centreX) so the row is ALWAYS bounded to availableWidth and can never grow
@@ -79,8 +175,9 @@ struct UpcomingStrip: View {
                 let isCurrent = i == currentIndex
                 let cx = ScrubberLayout.centreX(i, count: items.count, availableWidth: availableWidth)
                 // Thumbnails stay at their RESTING fit size — no scale-up, no fisheye (build 38). The
-                // current item is ringed in the accent; everything else rests dimmer.
-                render(item)?.resizable().scaledToFill()
+                // current item is ringed in the accent; everything else rests dimmer. Rendered from
+                // the cached obscured thumbnail (FIX 1), so the strip never re-blurs during a scrub.
+                thumbImage(item)?.resizable().scaledToFill()
                     .frame(width: thumb, height: thumb)
                     .clipShape(RoundedRectangle(cornerRadius: 8))
                     .overlay {
@@ -98,24 +195,33 @@ struct UpcomingStrip: View {
         // 38). Bound DIRECTLY to scrubIndex/scrubX with NO animation, so it tracks the finger 1:1
         // (snappy + legible) instead of bouncing tiny thumbs. Clamped to stay on-screen; gone at rest.
         .overlay(alignment: .topLeading) { floatingPreview }
-        // Scrub: live jump-to-review as the finger moves; minimumDistance 0 so a tap also jumps.
-        // `scrubIndex`/`scrubX` are set on every change (driving the preview) and cleared on release.
+        // Keep the thumbnail cache in step with the live tray so it can't grow unbounded across a
+        // long review session (FIX 1). Pruning on the id-set is cheap and runs only when the tray
+        // membership actually changes.
+        .onChange(of: items.map(\.id)) { _, ids in thumbnails.cache.prune(toItemIDs: Set(ids)) }
+        // Scrub (FIX 1 — DECOUPLED): the finger only drives the LOCAL `scrubIndex`/`scrubX`, which
+        // floats the CHEAP cached preview 1:1 (no `onScrub`, so no per-frame `queue.jumpTo` and no
+        // heavy current-card swap that made the preview lag). The big card jump is committed ONCE on
+        // release. minimumDistance 0 so a tap (one onChanged, then onEnded) also jumps.
         .gesture(
             DragGesture(minimumDistance: 0)
                 .onChanged { value in
-                    let idx = ScrubberLayout.index(forX: value.location.x, count: items.count, availableWidth: availableWidth)
-                    scrubIndex = idx
+                    scrubIndex = ScrubberLayout.index(forX: value.location.x, count: items.count, availableWidth: availableWidth)
                     scrubX = value.location.x
-                    onScrub(idx)
                 }
-                .onEnded { _ in scrubIndex = nil }
+                .onEnded { _ in
+                    if let idx = scrubIndex { onScrub(idx) }   // commit the heavy card swap ONCE, on finger up
+                    scrubIndex = nil
+                }
         )
     }
 
     /// The single large floating preview shown only while scrubbing. Positioned above the band with its
     /// horizontal centre at the finger's x, clamped so it never runs off either edge of the strip.
     @ViewBuilder private var floatingPreview: some View {
-        if let idx = scrubIndex, items.indices.contains(idx), let img = render(items[idx]) {
+        // Reads the SAME cached thumbnail as the strip (FIX 1): the preview is a pure already-rendered
+        // image move tracking the finger, never a per-frame blur.
+        if let idx = scrubIndex, items.indices.contains(idx), let img = thumbImage(items[idx]) {
             let half = Self.previewSize / 2
             // Clamp the preview's CENTRE x so the box stays fully on-screen within [half, width-half].
             let cx = min(max(half, scrubX), availableWidth - half)

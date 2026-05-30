@@ -210,7 +210,9 @@ struct ReviewView: View {
                                 items: queue.items,
                                 currentIndex: queue.currentIndex,
                                 availableWidth: proxy.size.width,
-                                render: { item in queue.obscured(item).map { Image(decorative: $0, scale: 1, orientation: .up) } },
+                                // Supply the full-res obscured CGImage; the strip caches a downscaled
+                                // thumbnail per item so a scrub does no per-frame blur (FIX 1).
+                                obscured: { item in queue.obscured(item) },
                                 onScrub: { queue.jumpTo($0) }
                             )
                         }
