@@ -8,7 +8,8 @@ import RecognitionKit
 final class ViewfinderModel: NSObject, ObservableObject {
     @Published var displayImage: CGImage?
     /// Recognised faces for the current displayed frame, for the live coral outline + name overlay.
-    /// LIVE PREVIEW ONLY — never baked into the saved photo. Cleared when a frame fails (no stale markers).
+    /// These are the TEMPORALLY SMOOTHED boxes (see `stabilizer`), not the raw per-frame detections,
+    /// so a still face's outline doesn't buzz. LIVE PREVIEW ONLY — never baked into the saved photo.
     @Published var recognisedFaces: [RecognisedFace] = []
     @Published var lastError: String?
     @Published var processingCount: Int = 0
@@ -21,6 +22,21 @@ final class ViewfinderModel: NSObject, ObservableObject {
     private let capturePipeline: CapturePipeline
     private let rosterLock = NSLock()
     private var rosterSnapshot: [EnrolledPerson] = []
+
+    // MARK: Temporal stabilization of the live recognised-face boxes
+    //
+    // Vision hands back a slightly different rect every frame even for a still face, so the raw coral
+    // outline buzzes. We smooth it with a pure EMA + flicker tolerance (FaceStabilizer). The overlay
+    // draws these smoothed rects DIRECTLY — there is deliberately no SwiftUI `.animation` chasing the
+    // values, since the EMA already eases them and a chasing animation would double-lag.
+    private let stabilizer = FaceStabilizer()
+    private var stabilized: [StabilizedFace] = []      // carried across frames (main thread only)
+    /// EMA weight toward each frame's new detection (0 = frozen, 1 = snap to raw). ~0.3 is calm: the
+    /// box eases without visible lag. Device-tunable.
+    private let stabilizeAlpha: CGFloat = 0.3
+    /// How many consecutive undetected frames a box survives before it's dropped — damps the
+    /// detect/no-detect flicker. ~2 frames. Device-tunable.
+    private let stabilizeMaxMisses: Int = 2
 
     @MainActor
     init(threshold: Double = RecognitionConfig.matchThreshold, store: RosterStore = RosterStore()) {
@@ -95,12 +111,20 @@ final class ViewfinderModel: NSObject, ObservableObject {
 
 extension ViewfinderModel: CameraSessionDelegate {
     func cameraSession(_ s: CameraSession, didOutput frame: CGImage) {
-        // On the camera background queue. Fail-closed: a nil result publishes nil (no clear frame)
-        // and clears the markers so none go stale over a dropped frame.
+        // On the camera background queue. Fail-closed: a nil result publishes nil (no clear frame).
         let result = processor.process(frame, roster: currentRoster())
         DispatchQueue.main.async {
             self.displayImage = result?.image
-            self.recognisedFaces = result?.recognised ?? []
+            // Temporally smooth the boxes (main thread, where `stabilized` lives). On a nil/failed
+            // frame we step with EMPTY detections rather than clearing outright, so the markers AGE
+            // OUT over `maxMisses` frames instead of blinking off on a single dropped frame — the
+            // calmer behaviour, and it matches the flicker tolerance we already apply per-face.
+            let detections = result?.recognised ?? []
+            self.stabilized = self.stabilizer.step(previous: self.stabilized,
+                                                   detections: detections,
+                                                   alpha: self.stabilizeAlpha,
+                                                   maxMisses: self.stabilizeMaxMisses)
+            self.recognisedFaces = self.stabilized.map(\.recognised)
         }
     }
 }
