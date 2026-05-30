@@ -10,6 +10,7 @@ import RecognitionKit
 private struct WidthKeyedPipeline: RecognitionPipeline {
     let faces: [FaceBox]
     let knownWidth: Int
+    var matchedPerson: EnrolledPerson? = nil   // returned on a match so the name can be asserted
     func detectFaces(in image: CGImage) -> [FaceBox] { faces }
     func embed(face: CGImage) throws -> Embedding {
         var v = [Float](repeating: 0, count: 512)
@@ -18,7 +19,8 @@ private struct WidthKeyedPipeline: RecognitionPipeline {
     }
     func match(_ e: Embedding, against roster: [EnrolledPerson]) -> MatchResult {
         let matched = e.values[knownWidth % 512] == 1
-        return MatchResult(person: nil, similarity: matched ? 1 : 0, isMatch: matched)
+        return MatchResult(person: matched ? matchedPerson : nil,
+                           similarity: matched ? 1 : 0, isMatch: matched)
     }
 }
 
@@ -63,13 +65,39 @@ final class FrameProcessorTests: XCTestCase {
         XCTAssertEqual(blurred, [CGRect(x: 0, y: 0, width: 40, height: 40)]) // only the stranger
     }
 
+    func test_surfacesRecognisedFacesWithName_notStrangers() {
+        let img = solid(200, 200)
+        // Stranger crop (width 40) + enrolled person crop (width 60).
+        let faces = [FaceBox(rect: CGRect(x: 0, y: 0, width: 40, height: 40)),
+                     FaceBox(rect: CGRect(x: 100, y: 100, width: 60, height: 60))]
+        let person = EnrolledPerson(name: "Ada", templates: [])
+        let pipeline = WidthKeyedPipeline(faces: faces, knownWidth: 60, matchedPerson: person)
+        let proc = FrameProcessor(pipeline: pipeline, obscurer: SpyObscurer { _ in })
+        let result = proc.process(img, roster: [])
+        // Only the matched face is surfaced — with its box and the matched person's name. The
+        // stranger is NOT in the recognised list (its embedding is discarded after the decision).
+        XCTAssertEqual(result?.recognised,
+                       [RecognisedFace(rect: CGRect(x: 100, y: 100, width: 60, height: 60), name: "Ada")])
+    }
+
+    func test_noRecognisedFacesWhenAllStrangers() {
+        let img = solid(200, 200)
+        let faces = [FaceBox(rect: CGRect(x: 0, y: 0, width: 40, height: 40))]
+        let pipeline = WidthKeyedPipeline(faces: faces, knownWidth: 60) // nothing matches width 40
+        let proc = FrameProcessor(pipeline: pipeline, obscurer: SpyObscurer { _ in })
+        let result = proc.process(img, roster: [])
+        XCTAssertEqual(result?.recognised, [])
+    }
+
     func test_failClosed_blursFaceWhenEmbedThrows() {
         let img = solid(200, 200)
         let faces = [FaceBox(rect: CGRect(x: 10, y: 10, width: 30, height: 30))]
         var blurred: [CGRect] = []
         let proc = FrameProcessor(pipeline: ThrowingEmbedPipeline(faces: faces),
                                   obscurer: SpyObscurer { blurred = $0 })
-        _ = proc.process(img, roster: [])
+        let result = proc.process(img, roster: [])
         XCTAssertEqual(blurred, [CGRect(x: 10, y: 10, width: 30, height: 30)])
+        // Undecidable face is obscured, not surfaced as recognised.
+        XCTAssertEqual(result?.recognised, [])
     }
 }

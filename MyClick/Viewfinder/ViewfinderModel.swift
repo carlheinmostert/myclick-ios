@@ -7,6 +7,9 @@ import RecognitionKit
 /// publish @Published changes on the main queue. The roster is snapshotted under a lock.
 final class ViewfinderModel: NSObject, ObservableObject {
     @Published var displayImage: CGImage?
+    /// Recognised faces for the current displayed frame, for the live coral outline + name overlay.
+    /// LIVE PREVIEW ONLY — never baked into the saved photo. Cleared when a frame fails (no stale markers).
+    @Published var recognisedFaces: [RecognisedFace] = []
     @Published var lastError: String?
     @Published var processingCount: Int = 0
     @Published var lastCaptureMs: Int?
@@ -92,8 +95,12 @@ final class ViewfinderModel: NSObject, ObservableObject {
 
 extension ViewfinderModel: CameraSessionDelegate {
     func cameraSession(_ s: CameraSession, didOutput frame: CGImage) {
-        // On the camera background queue. Fail-closed: a nil result publishes nil (no clear frame).
-        let out = processor.process(frame, roster: currentRoster())
-        DispatchQueue.main.async { self.displayImage = out }
+        // On the camera background queue. Fail-closed: a nil result publishes nil (no clear frame)
+        // and clears the markers so none go stale over a dropped frame.
+        let result = processor.process(frame, roster: currentRoster())
+        DispatchQueue.main.async {
+            self.displayImage = result?.image
+            self.recognisedFaces = result?.recognised ?? []
+        }
     }
 }
