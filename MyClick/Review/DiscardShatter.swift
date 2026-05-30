@@ -49,12 +49,27 @@ struct DiscardShatter: View {
     /// pour begins (CHANGE 2). The pour ignores the finer levels below this and ramps from here
     /// (w/24) through the coarser tail (w/13 -> w/7).
     let standardLevel: Int
+    /// The card's SCALE at the moment of the discard commit (FIX 2). On a TAP this is 1 (the card was
+    /// at full size); on a DRAG it is the drag-end scale the live card had already shrunk to
+    /// (`discardDragShrink`). The pour CONTINUES the shrink from here down to the deep in-bin scale, so
+    /// the hand-off from the live card to the shatter has no scale jump and the total shrink reads the
+    /// same on both paths. Defaults to 1 (tap behaviour) for any caller that doesn't pass it.
+    var initialScale: CGFloat = 1
+    /// How long the pour runs (FIX 3). Defaults to the shared `ReviewActionTiming.total` so Discard
+    /// completes in the same time as Save, Skip, and Undo. The completion callback fires after exactly
+    /// this duration, so the queue mutates in step with the other actions.
+    var duration: Double = ReviewActionTiming.total
     let onComplete: () -> Void
 
-    /// How far the pouring group shrinks INTO the bin (FIX 2). At 0.9 the group ends at ~0.1 scale,
-    /// so it gets progressively much smaller the closer it gets to the trash — the discard mirror of
-    /// the save folding small into the folder. Device-tunable.
+    /// How far the pouring group shrinks INTO the bin (FIX 2). At 0.9 the deep in-bin scale is ~0.1, so
+    /// the group ends much smaller the closer it gets to the trash — the discard mirror of the save
+    /// folding small into the folder. Device-tunable.
     static let shrinkDepth: CGFloat = 0.9
+
+    /// The deep in-bin scale the pour ALWAYS ends at, regardless of where it started (FIX 2). Both the
+    /// tap path (starts at scale 1) and the drag path (starts at the pre-shrunk `initialScale`) end
+    /// here, so the photo always lands in the bin at the same deep shrink.
+    static var finalScale: CGFloat { 1 - shrinkDepth }
 
     // The pour: from the release offset down to the trash, shrinking + fading, coarsening.
     @State private var dissolveProgress: CGFloat = 0
@@ -103,12 +118,13 @@ struct DiscardShatter: View {
                 }
             }
             .frame(width: displaySize.width, height: displaySize.height)
-            // Pour group transforms. At dissolveProgress 0 the group sits at initialOffset (exactly
-            // matching the released card); at 1 it has slid onto the trash, shrunk and faded.
-            // `shrinkDepth` is how far the group shrinks INTO the bin: at 0.9 it ends at ~0.1 scale,
-            // so the photo gets progressively MUCH smaller as it pours into the trash — the discard
-            // mirror of the save folding small into the folder (FIX 2). Device-tunable.
-            .scaleEffect(1 - dissolveProgress * Self.shrinkDepth)
+            // Pour group transforms. At dissolveProgress 0 the group sits at initialOffset AND
+            // initialScale (exactly matching the released card — no offset jump, no scale jump); at 1
+            // it has slid onto the trash, shrunk to the deep in-bin scale, and faded. The scale
+            // CONTINUES from `initialScale` (1 on a tap; the drag-end shrink on a drag) down to
+            // `finalScale` (~0.1), so the total shrink reads the same on both paths and the live
+            // card -> shatter hand-off has no scale pop (FIX 2). Device-tunable via `shrinkDepth`.
+            .scaleEffect(initialScale + (Self.finalScale - initialScale) * dissolveProgress)
             .offset(x: initialOffset.width + pourDX * dissolveProgress,
                     y: initialOffset.height + pourDY * dissolveProgress)
             .opacity(1 - dissolveProgress * 0.9)
@@ -116,13 +132,15 @@ struct DiscardShatter: View {
         }
         .onAppear {
             // No render here (CHANGE 2): all pixelation levels were pre-rendered in ReviewView off
-            // the hot path and handed over via `pixLevels`. Pour straight away (~0.28 s) from the
-            // release offset down into the trash, coarsening as it goes. Starting the animation in
+            // the hot path and handed over via `pixLevels`. Pour straight away (over `duration`) from
+            // the release offset down into the trash, coarsening as it goes. Starting the animation in
             // the same frame the view appears (no Core Image crunch first) is what removes the pause.
-            withAnimation(.easeIn(duration: 0.28)) { dissolveProgress = 1 }
+            // `duration` is the shared `ReviewActionTiming.total` so Discard paces with the other three
+            // actions (FIX 3).
+            withAnimation(.easeIn(duration: duration)) { dissolveProgress = 1 }
 
-            // Notify caller once the pour lands.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) { onComplete() }
+            // Notify caller once the pour lands (same `duration` so the queue mutates in step).
+            DispatchQueue.main.asyncAfter(deadline: .now() + duration) { onComplete() }
         }
         .allowsHitTesting(false)
     }

@@ -2,6 +2,16 @@
 import SwiftUI
 import CoreGraphics
 
+/// The SINGLE SOURCE OF TRUTH for how long a review action's exit/entry animation takes (FIX 3).
+/// Save, Discard, Skip, and Undo each complete their full animation in EXACTLY `total` seconds, so the
+/// four actions feel like one family (Undo previously snapped in at ~0.3s and felt out of step). Each
+/// action keeps its own FEEL (the save/skip eases, the discard pour, the undo spring) but is scaled to
+/// fit this shared total. Device-tunable: change this one value to retune every action's pace at once.
+enum ReviewActionTiming {
+    /// Total duration of every review action's exit/entry animation. One number, tuned on device.
+    static let total: Double = 0.42
+}
+
 /// Captures the on-screen centre of the folder ("Save") glyph so the save animation can fly the
 /// card to the real control rather than a guessed offset. The folder control tags itself with an
 /// .anchorPreference(bounds); the ZStack resolves it against its own coordinate space.
@@ -92,6 +102,7 @@ struct ReviewView: View {
     @State private var obscuredCache: CGImage?
     @State private var obscuredCacheKey: ObscuredCacheKey?
     @State private var discardInitialOffset: CGSize = .zero  // the card's drag at the discard commit, handed to the pour (CHANGE 3)
+    @State private var discardInitialScale: CGFloat = 1       // the card's live scale at the discard commit, handed to the pour so it continues the shrink (FIX 2)
     @State private var exitOffset: CGSize = .zero // the outgoing card flies here, then the queue mutates
     @State private var exitScale: CGFloat = 1
     @State private var exitOpacity: CGFloat = 1    // outgoing card fades slightly as it recedes (skip-to-back, CHANGE 4)
@@ -211,13 +222,15 @@ struct ReviewView: View {
             if let img = shatterImage {
                 DiscardShatter(image: img, displaySize: cardSize, trashCenter: trashCenter,
                                initialOffset: discardInitialOffset, pixLevels: pixLevels,
-                               standardLevel: ReviewView.discardStandardLevel) {
+                               standardLevel: ReviewView.discardStandardLevel,
+                               initialScale: discardInitialScale) {
                     // The shatter IS the discard exit: mutate the queue only when the pour lands.
                     queue.discard()
                     shatterImage = nil
                     drag = .zero
                     entryOffset = .zero; entryScale = 1   // ensure the next card is un-offset/un-scaled after a discard (FIX 3)
                     discardInitialOffset = .zero
+                    discardInitialScale = 1               // reset so the next card starts the pour from full size (FIX 2)
                     reviewedCount += 1
                     // Trash target bumps as the blocks land in it.
                     trashBump = true
@@ -414,6 +427,14 @@ struct ReviewView: View {
             .scaleEffect(x: 1 - saveFold * 0.9,
                          y: 1 - min(1, saveFold * 1.35) * 0.9,   // height creases a touch ahead of width
                          anchor: .center)
+            // Discard drag-shrink (FIX 2): the discard mirror of the save fold above. As the card is
+            // dragged DOWN it shrinks PROGRESSIVELY (tied to the same down-drag amount the pixelation
+            // uses), so by the time the user releases past the discard threshold the card is already
+            // partly shrunk. DiscardShatter is then handed this exact scale and CONTINUES the shrink
+            // from it into the trash — so the deep shrink reads the same whether the user TAPPED (full
+            // shrink from centre) or DRAGGED (pre-shrunk here, then continued). Identity (1) at rest or
+            // on any non-downward drag.
+            .scaleEffect(discardDragShrink(dragHeight: drag.height, threshold: threshold), anchor: .center)
             .offset(x: drag.width + exitOffset.width + entryOffset.width,
                     y: drag.height + exitOffset.height + entryOffset.height)
             .scaleEffect(exitScale)
@@ -740,7 +761,8 @@ struct ReviewView: View {
             var snap = Transaction(); snap.disablesAnimations = true
             withTransaction(snap) { exitOffset = drag; drag = .zero }   // preserve position; drag->0 so rotation source is 0
             let target = folderTravel()
-            withAnimation(.easeIn(duration: 0.22)) { saveFold = 1; exitOffset = target } completion: {
+            // Runs for the shared action total so Save paces with the other three (FIX 3).
+            withAnimation(.easeIn(duration: ReviewActionTiming.total)) { saveFold = 1; exitOffset = target } completion: {
                 guard generation == commitGeneration else { return }   // a newer action superseded this (FIX 5)
                 Task { @MainActor in
                     // Surface save failures, no silent fallback (FIX 6): only advance the counter +
@@ -768,13 +790,18 @@ struct ReviewView: View {
             // The live card is hidden while it plays.
             if let item = queue.current, let img = queue.obscured(item) {
                 discardInitialOffset = drag
+                // Hand the live card's CURRENT scale to the pour so it continues the shrink from there
+                // with no jump (FIX 2). On a TAP drag.height == 0, so this is 1 (full-from-centre, deep
+                // shrink over the long pour); on a DRAG it is the pre-shrunk drag-end scale, and the
+                // pour continues from it — so both paths read the same deep shrink.
+                discardInitialScale = discardDragShrink(dragHeight: drag.height, threshold: threshold)
                 shatterImage = img
             } else {
-                // Fail-safe if rendering failed. Reset drag/discardInitialOffset (FIX 2) so the next
-                // card doesn't inherit a downward offset (pre-pixelated).
+                // Fail-safe if rendering failed. Reset drag/discardInitialOffset/scale (FIX 2) so the
+                // next card doesn't inherit a downward offset (pre-pixelated) or a shrunk scale.
                 queue.discard(); reviewedCount += 1
                 var reset = Transaction(); reset.disablesAnimations = true
-                withTransaction(reset) { drag = .zero; discardInitialOffset = .zero }
+                withTransaction(reset) { drag = .zero; discardInitialOffset = .zero; discardInitialScale = 1 }
             }
             // Spring any partial leftward fold back to 0 (a drag that resolved to discard) (CHANGE 1).
             withAnimation(.spring()) { saveFold = 0 }
@@ -786,7 +813,8 @@ struct ReviewView: View {
             // sends it to the back of the queue, and the Skip control bumps on arrival. Deferred
             // mutation: the queue changes only at completion.
             let target = skipTravel()
-            withAnimation(.easeIn(duration: 0.28)) {
+            // Runs for the shared action total so Skip paces with the other three (FIX 3).
+            withAnimation(.easeIn(duration: ReviewActionTiming.total)) {
                 exitOffset = target
                 exitScale = 0.06           // shrink into the icon
                 exitOpacity = 0
@@ -828,8 +856,12 @@ struct ReviewView: View {
                     exitOffset = .zero; exitScale = 1; exitOpacity = 1
                 }
                 // Animate to identity on the NEXT tick, after the id-reset has settled (FIX 3).
+                // The grow-in keeps its spring FEEL but its response is the shared action total so Undo
+                // paces with Save/Discard/Skip — it previously snapped in at ~0.3s and felt out of step
+                // (FIX 3, this change). `response` sets the spring's settling period, so it is the
+                // spring's analogue of the eases' `duration`.
                 DispatchQueue.main.async {
-                    withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                    withAnimation(.spring(response: ReviewActionTiming.total, dampingFraction: 0.8)) {
                         entryOffset = .zero; entryScale = 1; saveFold = 0   // grow to full scale + centre; clear any partial fold
                     } completion: {
                         undoInFlight = false

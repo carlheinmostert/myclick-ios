@@ -25,6 +25,23 @@ func discardPixelateAmount(dragHeight: CGFloat, threshold: CGFloat) -> CGFloat {
     return min(1, max(0, dragHeight / (threshold * 1.3)))
 }
 
+/// Map a downward drag distance to the LIVE discard SCALE the card shows while being dragged down
+/// (FIX 2). The discard's deep shrink barely read on a DRAG because the pour started from the released
+/// (already-near-the-trash) offset, so the 1->deep scale span was foreshortened into a short, quick
+/// pour; on a TAP the pour ran the full distance from screen centre and the shrink read deep. The fix
+/// is the discard mirror of `saveDragFold`: shrink the live card PROGRESSIVELY as it is dragged down,
+/// tied to the SAME normalised amount the pixelation uses (`discardPixelateAmount`), so by release the
+/// card is already partly shrunk. `DiscardShatter` is then handed this drag-end scale and CONTINUES
+/// the shrink from it down to the same deep in-bin scale (no jump back to full size) — so the total
+/// shrink reads the same whether tapped (full-from-centre) or dragged (pre-shrunk, then continued).
+/// Returns 1 at rest / upward drag; reaches `1 - maxShrink` at full pixelation (a bit past threshold).
+/// `maxShrink` is device-tunable: how much of the shrink happens DURING the drag before the pour
+/// continues the rest.
+func discardDragShrink(dragHeight: CGFloat, threshold: CGFloat, maxShrink: CGFloat = 0.45) -> CGFloat {
+    let amount = discardPixelateAmount(dragHeight: dragHeight, threshold: threshold)
+    return 1 - maxShrink * amount
+}
+
 /// Map a leftward drag distance to a 0...1 SAVE FOLD amount (CHANGE 1), the save mirror of
 /// `discardPixelateAmount`. The card progressively folds as it is dragged LEFT (toward the folder),
 /// driven live by the drag; it is fully folded a bit past the save threshold (at 1.3x threshold), so

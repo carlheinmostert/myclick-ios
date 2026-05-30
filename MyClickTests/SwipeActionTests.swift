@@ -37,6 +37,44 @@ final class SwipeActionTests: XCTestCase {
         XCTAssertEqual(discardPixelateAmount(dragHeight: 100, threshold: 0), 0, accuracy: 0.0001)
     }
 
+    // MARK: discard drag-down live shrink mapping (FIX 2)
+    // The discard mirror of the save fold: the live card shrinks as it is dragged DOWN, so the deep
+    // shrink reads the same on a TAP (drag 0 -> scale 1, full shrink comes from the pour) and a DRAG
+    // (pre-shrunk here, then the pour continues from this scale).
+    func test_dragShrink_tap_isFullSize() {
+        // A TAP is drag.height == 0 -> the live card is at full size; the pour does the whole shrink.
+        XCTAssertEqual(discardDragShrink(dragHeight: 0, threshold: t), 1, accuracy: 0.0001)
+    }
+    func test_dragShrink_upwardDrag_isFullSize() {
+        // Upward drag (skip direction) never shrinks the discard card.
+        XCTAssertEqual(discardDragShrink(dragHeight: -50, threshold: t), 1, accuracy: 0.0001)
+    }
+    func test_dragShrink_atThreshold_isPartial() {
+        // At the discard threshold the card is partly shrunk: scale = 1 - maxShrink * (1/1.3).
+        let expected = 1 - 0.45 * (1 / 1.3)
+        XCTAssertEqual(discardDragShrink(dragHeight: t, threshold: t), expected, accuracy: 0.0001)
+    }
+    func test_dragShrink_atFullPixelation_reachesMinScale() {
+        // At 1.3x threshold (full pixelation) the live card is shrunk by the whole maxShrink amount,
+        // so the pour CONTINUES from here down to the deep in-bin scale.
+        XCTAssertEqual(discardDragShrink(dragHeight: t * 1.3, threshold: t), 1 - 0.45, accuracy: 0.0001)
+    }
+    func test_dragShrink_aboveClamps() {
+        XCTAssertEqual(discardDragShrink(dragHeight: t * 5, threshold: t), 1 - 0.45, accuracy: 0.0001)
+    }
+    func test_dragShrink_isMonotonicNonIncreasing() {
+        // Dragging further down never grows the card back.
+        let a = discardDragShrink(dragHeight: t * 0.3, threshold: t)
+        let b = discardDragShrink(dragHeight: t * 0.8, threshold: t)
+        let c = discardDragShrink(dragHeight: t * 1.3, threshold: t)
+        XCTAssertGreaterThanOrEqual(a, b)
+        XCTAssertGreaterThanOrEqual(b, c)
+    }
+    func test_dragShrink_customMaxShrink_isHonoured() {
+        // The device-tunable depth scales the live shrink.
+        XCTAssertEqual(discardDragShrink(dragHeight: t * 1.3, threshold: t, maxShrink: 0.6), 0.4, accuracy: 0.0001)
+    }
+
     // MARK: save drag-driven fold mapping (CHANGE 1)
     func test_saveFold_rightDrag_isZero() {
         // rightward drag (undo direction) never folds the save card
