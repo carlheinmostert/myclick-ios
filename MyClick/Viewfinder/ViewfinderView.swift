@@ -151,8 +151,33 @@ struct ViewfinderView: View {
     @ObservedObject var settings: AppSettings
     @State private var showError = false
     @State private var showReview = false
+    // On iPhone the vertical size class is `.compact` in BOTH landscapes and `.regular` in portrait,
+    // so it is the reliable landscape signal here. In landscape we reflow the camera controls to a
+    // trailing vertical bar (Apple-Camera style); portrait keeps the original bottom bar untouched.
+    @Environment(\.verticalSizeClass) private var vSizeClass
+
+    /// The shutter button — identical internals in both layouts, including the anchorPreference that
+    /// publishes its real on-screen frame for the coral trim (portrait) and so its geometry stays
+    /// consistent. Factored out so the portrait bottom bar and the landscape trailing bar share it.
+    @ViewBuilder private var shutterButton: some View {
+        Button { model.shutter() } label: {
+            Circle().fill(.white).frame(width: 72, height: 72)
+                .overlay(Circle().stroke(.black.opacity(0.2), lineWidth: 2))
+        }
+        // Publish the shutter's real frame so the coral trim hugs it on any device (CHANGE 3).
+        .anchorPreference(key: ShutterCenterKey.self, value: .bounds) { $0 }
+    }
+
+    /// The flip-camera button — shared by both layouts.
+    @ViewBuilder private var flipButton: some View {
+        Button { model.flipCamera() } label: {
+            Image(systemName: "arrow.triangle.2.circlepath.camera")
+                .font(.title2).foregroundStyle(.white).frame(width: 56, height: 56)
+        }
+    }
 
     var body: some View {
+        let isLandscape = vSizeClass == .compact
         ZStack {
             Color.black.ignoresSafeArea()
             if let img = model.displayImage {
@@ -172,25 +197,38 @@ struct ViewfinderView: View {
                 // Fail-closed: show nothing recognisable until a processed (safe) frame exists.
                 ProgressView().tint(.white)
             }
-            VStack {
-                Spacer()
+            if isLandscape {
+                // LANDSCAPE: Apple-Camera-style trailing vertical bar. The outer HStack's leading
+                // Spacer pushes the control column to hug the trailing edge; inside, the flip button
+                // sits above the vertically-centred shutter and a matching clear balancer below it
+                // (the portrait arrangement rotated 90deg). Padding mirrors the portrait values on
+                // the rotated axes.
                 HStack {
-                    Button { model.flipCamera() } label: {
-                        Image(systemName: "arrow.triangle.2.circlepath.camera")
-                            .font(.title2).foregroundStyle(.white).frame(width: 56, height: 56)
-                    }
                     Spacer()
-                    Button { model.shutter() } label: {
-                        Circle().fill(.white).frame(width: 72, height: 72)
-                            .overlay(Circle().stroke(.black.opacity(0.2), lineWidth: 2))
+                    VStack {
+                        flipButton
+                        Spacer()
+                        shutterButton
+                        Spacer()
+                        Color.clear.frame(width: 56, height: 56)   // balances the flip button so the shutter stays centred
                     }
-                    // Publish the shutter's real frame so the coral trim hugs it on any device (CHANGE 3).
-                    .anchorPreference(key: ShutterCenterKey.self, value: .bounds) { $0 }
-                    Spacer()
-                    Color.clear.frame(width: 56, height: 56)   // balances the flip button so the shutter stays centred
+                    .padding(.vertical, 28)
+                    .padding(.trailing, 40)
                 }
-                .padding(.horizontal, 28)
-                .padding(.bottom, 40)
+            } else {
+                // PORTRAIT: original bottom bar, unchanged.
+                VStack {
+                    Spacer()
+                    HStack {
+                        flipButton
+                        Spacer()
+                        shutterButton
+                        Spacer()
+                        Color.clear.frame(width: 56, height: 56)   // balances the flip button so the shutter stays centred
+                    }
+                    .padding(.horizontal, 28)
+                    .padding(.bottom, 40)
+                }
             }
         }
         // Coral trim that caps over the shutter's TOP contour (CHANGE 3). Anchored to the shutter
@@ -201,7 +239,11 @@ struct ViewfinderView: View {
         // constants are device-tunable.
         .overlayPreferenceValue(ShutterCenterKey.self) { anchor in
             GeometryReader { proxy in
-                if let anchor {
+                // The coral ShutterTrim is tuned for PORTRAIT — it caps the shutter's TOP and rides
+                // the live-viewport BOTTOM seam. That geometry is meaningless when the shutter sits on
+                // the trailing edge in landscape, so we omit it there (the plain white shutter circle
+                // with its existing stroke stands alone). Trailing-edge trim is a future refinement.
+                if !isLandscape, let anchor {
                     let rect = proxy[anchor]
                     // FIX 1: the flat line should ride on the LIVE viewport's bottom edge, not on a
                     // shutter-derived y. The live image is shown `scaledToFit` in this same overlay
