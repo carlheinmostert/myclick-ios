@@ -127,6 +127,24 @@ final class ReviewQueueTests: XCTestCase {
         XCTAssertEqual(q.current?.hiddenCount, before + 1)   // it is in the blur set
     }
 
+    func test_addManualFace_returnsNewFaceId_forAutoSelect() {
+        // Issue D: a created blur is born SELECTED, so addManualFace returns the new face's id for the
+        // view to set as selectedManualFaceId (3-handle toolbar shows immediately, no second tap).
+        let mc = ManualFaceCapture(faceDetector: NoFaceDetector(), bodyDetector: NoBodyDetector())
+        let q = ReviewQueue(obscurer: PassThroughObscurer(), saver: FakeSaver(), manualCapture: mc)
+        q.enqueue(item())
+        let returnedId = q.addManualFace(atImagePoint: CGPoint(x: 2, y: 2))
+        XCTAssertNotNil(returnedId)
+        XCTAssertEqual(returnedId, q.current?.faces.last?.id, "returns the id of the face it just added")
+    }
+
+    func test_addManualFace_returnsNil_whenNoCurrentItem() {
+        // No item in the tray: nothing is added, so there is no id to auto-select.
+        let mc = ManualFaceCapture(faceDetector: NoFaceDetector(), bodyDetector: NoBodyDetector())
+        let q = ReviewQueue(obscurer: PassThroughObscurer(), saver: FakeSaver(), manualCapture: mc)
+        XCTAssertNil(q.addManualFace(atImagePoint: CGPoint(x: 2, y: 2)))
+    }
+
     func test_updateManualFace_movesRectById() {
         let mc = ManualFaceCapture(faceDetector: NoFaceDetector(), bodyDetector: NoBodyDetector())
         let q = ReviewQueue(obscurer: PassThroughObscurer(), saver: FakeSaver(), manualCapture: mc)

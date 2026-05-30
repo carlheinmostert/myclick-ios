@@ -53,10 +53,16 @@ final class ReviewQueue: ObservableObject {
     /// original and append the resulting hidden, blur-only `ReviewFace`. The human backstop for a
     /// missed face (step F): a tap ALWAYS adds a blur (fail-closed tier chain guarantees it). No
     /// embeddings are computed; nothing is written to disk.
-    func addManualFace(atImagePoint imagePoint: CGPoint) {
-        guard items.indices.contains(currentIndex) else { return }
+    ///
+    /// Returns the new face's `id` so the caller can auto-SELECT it (issue D): a manual blur is born
+    /// selected, with its 3-handle toolbar already showing so it can be moved/resized immediately —
+    /// no second tap. Returns nil only if there is no current item (nothing was added).
+    @discardableResult
+    func addManualFace(atImagePoint imagePoint: CGPoint) -> UUID? {
+        guard items.indices.contains(currentIndex) else { return nil }
         let face = manualCapture.face(atImagePoint: imagePoint, in: items[currentIndex].original)
         items[currentIndex].faces.append(face)
+        return face.id
     }
 
     /// Move/resize a MANUAL face by id (live drag from the review overlay). Detected faces are not

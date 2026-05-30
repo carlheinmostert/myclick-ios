@@ -923,7 +923,13 @@ struct ReviewView: View {
         }
         // Nothing selected: only treat taps inside the drawn photo as add-a-face; ignore letterbox margins.
         guard p.x >= 0, p.y >= 0, p.x <= imageSize.width, p.y <= imageSize.height else { return }
-        queue.addManualFace(atImagePoint: p)
+        // A created blur is born SELECTED (issue D): auto-select the new face so its 3-handle toolbar
+        // shows immediately and it can be moved/resized without a second tap. The select is written
+        // without animation so the handle row appears the same frame as the ellipse.
+        if let newId = queue.addManualFace(atImagePoint: p) {
+            var t = Transaction(); t.disablesAnimations = true
+            withTransaction(t) { selectedManualFaceId = newId }
+        }
     }
 }
 
