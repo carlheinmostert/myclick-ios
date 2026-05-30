@@ -9,10 +9,11 @@ import CoreGraphics
 /// fit this shared total. Device-tunable: change this one value to retune every action's pace at once.
 enum ReviewActionTiming {
     /// Total duration of every review action's exit/entry animation. One number, tuned on device.
-    /// Build 45: doubled 0.42 -> 0.84 on device feedback (the triage exits read a touch fast). Keeps
+    /// Build 45: doubled 0.42 -> 0.84 on device feedback (the triage exits read a touch fast).
+    /// Build 46: raised 0.84 -> 1.3 on continued device feedback (still read too fast at 0.84). Keeps
     /// Save/Discard/Skip/Undo uniform — they all scale off this — just slower; Discard's internal beats
     /// scale with it too.
-    static let total: Double = 0.84
+    static let total: Double = 1.3
 }
 
 /// Captures the on-screen centre of the folder ("Save") glyph so the save animation can fly the
