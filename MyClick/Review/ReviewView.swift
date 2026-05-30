@@ -37,6 +37,15 @@ struct ReviewView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var drag: CGSize = .zero
+    // Zoom/pan (build 31): a single transform on the whole card group (image + face markers + manual
+    // ellipses) so they stay perfectly aligned at any zoom. `zoom`/`pan` are the committed values;
+    // the *InProgress accumulators hold the live magnify/pan deltas so the gesture tracks the finger
+    // without re-reading the committed state mid-gesture. The effective transform is
+    // `.scaleEffect(zoom * magnifyInProgress).offset(pan + panInProgress)` (see liveZoom/livePan).
+    @State private var zoom: CGFloat = 1
+    @State private var pan: CGSize = .zero
+    @State private var magnifyInProgress: CGFloat = 1   // live magnify factor during a pinch (1 at rest)
+    @State private var panInProgress: CGSize = .zero    // live pan delta during a zoomed drag (.zero at rest)
     @State private var commitTick = 0
     @State private var committedFeedback: SensoryFeedback = .success
     @State private var shatterImage: CGImage?     // non-nil while the discard animation plays
@@ -59,6 +68,19 @@ struct ReviewView: View {
     @State private var skipCenter: CGPoint = .zero     // live on-screen centre of the Skip glyph (CHANGE 2 absorb target)
     private let threshold: CGFloat = 90   // tune on device
     private let fluentAfter = 6           // controls quieten once this many cards reviewed
+
+    // Zoom feel constants (build 31). Sensible defaults; device-tuned in the morning.
+    private let minZoom: CGFloat = 1      // fit
+    private let maxZoom: CGFloat = 5      // deepest pinch-in (spec §2 / §7)
+    private let doubleTapZoom: CGFloat = 2.5  // the zoomed level a double-tap toggles to
+    /// Effective (live) zoom = committed zoom times the in-progress pinch factor, clamped.
+    private var liveZoom: CGFloat { min(maxZoom, max(minZoom, zoom * magnifyInProgress)) }
+    /// Effective (live) pan = committed pan plus the in-progress drag delta. Forced to .zero at fit
+    /// so a fit-scale card is never offset.
+    private var livePan: CGSize {
+        guard liveZoom > 1 else { return .zero }
+        return CGSize(width: pan.width + panInProgress.width, height: pan.height + panInProgress.height)
+    }
     /// How far above the bottom safe-area inset the Discard (trash) glyph sits in DECK mode (no
     /// carousel), and where the discard pour terminates there. The control's `.padding(.bottom,)`
     /// reads this so the pour endpoint (resolved from the TrashCenterKey anchor) coincides. Device-
@@ -222,6 +244,11 @@ struct ReviewView: View {
         GeometryReader { geo in
             let display = geo.size
             let obscured = queue.obscured(item)
+            // The card GROUP (obscured image + pixelation preview + every face/manual marker) is built
+            // here and gets ONE zoom/pan transform applied below, so the image and all markers stay
+            // perfectly aligned at any zoom. The triage offset/fold and the card-level tap/drag
+            // gestures wrap the transformed group; the marker gestures live INSIDE the transform so a
+            // drag on a marker adjusts it in fit-space (unscaled local space), unaffected by zoom.
             ZStack {
                 if let obscured {
                     Image(decorative: obscured, scale: 1, orientation: .up)
@@ -266,6 +293,7 @@ struct ReviewView: View {
                             face: face,
                             imageSize: imageSize,
                             display: display,
+                            zoom: liveZoom,
                             onMove: { rect in queue.updateManualFace(id: face.id, rect: rect) },
                             onRemove: { queue.removeFace(id: face.id) }
                         )
@@ -278,6 +306,13 @@ struct ReviewView: View {
                     }
                 }
             }
+            // ONE zoom/pan transform on the whole card group (build 31). Scale about centre first,
+            // then offset — `fitPoint(fromCardPoint:)` inverts exactly this order. The marker gestures
+            // are INSIDE this, so they report fit-space (unscaled-local) translations and need no
+            // per-zoom division. The card-level tap/drag attached below are OUTSIDE it, so they report
+            // outer-card-space points that `handleTap`/the pan gesture invert through `fitPoint`.
+            .scaleEffect(liveZoom, anchor: .center)
+            .offset(livePan)
             .contentShape(Rectangle())
             // Save fold (CHANGE 1): a colourless SINGLE-VALUE fold (NO 3D rotation, NO swivel, NO
             // colour), DRIVEN LIVE by a leftward drag and ANIMATED to 1 on commit. As the card is
@@ -296,17 +331,40 @@ struct ReviewView: View {
             .scaleEffect(exitScale)
             .opacity(exitOpacity)
             .rotationEffect(.degrees(drag.width < 0 ? 0 : Double(drag.width / 20)))
-            .gesture(dragGesture(imageSize: CGSize(width: item.original.width, height: item.original.height),
-                                 display: display))
+            // Double-tap toggles fit <-> zoom centred on the tap (declared with higher count so it
+            // wins over the single tap). Single tap routes to handleTap (toggle marker / reverse
+            // detect). Both report points in the card's OUTER space; double-tap centring inverts
+            // through `fitPoint`.
+            .onTapGesture(count: 2) { location in
+                toggleDoubleTapZoom(at: location, display: display)
+            }
             .onTapGesture { location in
                 handleTap(location, imageSize: CGSize(width: item.original.width, height: item.original.height),
                           display: display)
             }
+            // Gesture arbitration (build 31). Magnify ALWAYS zooms; a card drag triages at fit but
+            // PANS when zoomed (triage suspended) — composed as a SimultaneousGesture so a pinch and a
+            // two-finger pan don't fight. Manual-ellipse markers attach their OWN drag inside the zoom
+            // transform, so a drag that lands on a marker is consumed there (the marker wins on a hit)
+            // and never reaches this card-level gesture. The drag below only fires when the touch
+            // misses every marker.
+            .gesture(
+                SimultaneousGesture(
+                    magnifyGesture(),
+                    cardDragGesture(imageSize: CGSize(width: item.original.width, height: item.original.height),
+                                    display: display)
+                )
+            )
             .onAppear { cardSize = display; renderPixPreview(for: item) }
             .onChange(of: display) { _, newValue in cardSize = newValue }
             // Re-render the pixelated discard preview whenever the front item changes, so the
             // drag-down preview and the seamless pour always use the current card's pixels (CHANGE 3).
-            .onChange(of: item.id) { _, _ in renderPixPreview(for: item) }
+            // Also reset zoom/pan so each new card starts at fit (a leftover zoom would hide the next
+            // photo's framing and re-suspend triage) (build 31).
+            .onChange(of: item.id) { _, _ in
+                renderPixPreview(for: item)
+                zoom = 1; pan = .zero; magnifyInProgress = 1; panInProgress = .zero
+            }
         }
     }
 
@@ -414,17 +472,73 @@ struct ReviewView: View {
     }
 
     // MARK: gestures
-    private func dragGesture(imageSize: CGSize, display: CGSize) -> some Gesture {
+
+    /// Pinch -> zoom. The live factor multiplies the committed `zoom` (via `liveZoom`) so the card
+    /// scales under the finger; on release the product is clamped into `minZoom...maxZoom` and
+    /// committed. When the result lands back at fit (~1) the pan snaps to .zero so a fit card is never
+    /// offset.
+    private func magnifyGesture() -> some Gesture {
+        MagnificationGesture()
+            .onChanged { value in magnifyInProgress = value }
+            .onEnded { _ in
+                zoom = min(maxZoom, max(minZoom, zoom * magnifyInProgress))
+                magnifyInProgress = 1
+                if zoom <= minZoom + 0.001 {
+                    zoom = minZoom
+                    withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) { pan = .zero }
+                }
+            }
+    }
+
+    /// The card-level drag. At fit (zoom == 1) it TRIAGES exactly as before (save/discard/skip/undo
+    /// via `swipeAction`, driving the live save fold). When zoomed in it PANS the card instead and
+    /// triage is suspended — the user pinches back to fit to triage. Pan accumulates live in
+    /// `panInProgress` (raw screen-space translation, which is correct for an offset on the
+    /// already-scaled group) and is folded into `pan` on release.
+    private func cardDragGesture(imageSize: CGSize, display: CGSize) -> some Gesture {
         DragGesture()
             .onChanged { value in
-                drag = value.translation
-                // Drive the save fold LIVE off a leftward drag (CHANGE 1). Rightward/zero -> 0.
-                saveFold = saveDragFold(dragWidth: value.translation.width, threshold: threshold)
+                if liveZoom > 1 {
+                    // Zoomed: pan, do not triage. Keep drag/saveFold at rest so no triage cue arms.
+                    panInProgress = value.translation
+                } else {
+                    drag = value.translation
+                    // Drive the save fold LIVE off a leftward drag (CHANGE 1). Rightward/zero -> 0.
+                    saveFold = saveDragFold(dragWidth: value.translation.width, threshold: threshold)
+                }
             }
             .onEnded { value in
-                let action = swipeAction(translation: value.translation, threshold: threshold)
-                commit(action)
+                if liveZoom > 1 {
+                    pan = CGSize(width: pan.width + value.translation.width,
+                                 height: pan.height + value.translation.height)
+                    panInProgress = .zero
+                } else {
+                    let action = swipeAction(translation: value.translation, threshold: threshold)
+                    commit(action)
+                }
             }
+    }
+
+    /// Double-tap toggles fit <-> a zoomed level (`doubleTapZoom`) centred on the tap point. When
+    /// zooming IN, choose `pan` so the tapped fit-space point ends up at the card centre (so the user
+    /// sees what they aimed at); when zooming OUT, reset to fit. The tap arrives in outer-card space,
+    /// so invert through `fitPoint` at the CURRENT transform to find what was tapped.
+    private func toggleDoubleTapZoom(at location: CGPoint, display: CGSize) {
+        if zoom > minZoom + 0.001 {
+            withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { zoom = minZoom; pan = .zero }
+            return
+        }
+        // Fit-space point under the finger (current transform is identity here, but invert for safety).
+        let fit = fitPoint(fromCardPoint: location, zoom: liveZoom, pan: livePan, displaySize: display)
+        let centre = CGPoint(x: display.width / 2, y: display.height / 2)
+        // For `.scaleEffect(z, anchor: .center).offset(pan)`, the fit point `fit` lands at
+        // centre + z*(fit - centre) + pan. To put it at `centre`, pan = -z*(fit - centre).
+        let target = CGSize(width: -doubleTapZoom * (fit.x - centre.x),
+                            height: -doubleTapZoom * (fit.y - centre.y))
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+            zoom = doubleTapZoom
+            pan = target
+        }
     }
 
     private func commit(_ action: SwipeAction) {
@@ -534,17 +648,21 @@ struct ReviewView: View {
     }
 
     private func handleTap(_ location: CGPoint, imageSize: CGSize, display: CGSize) {
+        // The tap arrives in the card's OUTER space; invert the zoom/pan transform first so marker
+        // hit-testing and the image mapping run in fit-space exactly as at zoom 1 (build 31). At fit
+        // this is the identity, so behaviour is unchanged when not zoomed.
+        let fit = fitPoint(fromCardPoint: location, zoom: liveZoom, pan: livePan, displaySize: display)
         // A tap that lands on an existing marker toggles it (unchanged). A tap on empty photo area
         // reverse-detects a missed face there and adds it to the blur set (step F). Manual faces own
         // an interactive overlay (drag/resize/tap-to-remove), so this empty-area path is only reached
         // for taps that miss every marker.
-        if let idx = faceIndex(atDisplayPoint: location, imageSize: imageSize, displaySize: display,
+        if let idx = faceIndex(atDisplayPoint: fit, imageSize: imageSize, displaySize: display,
                                faces: queue.current?.faces ?? []) {
             queue.toggleFace(idx)
             return
         }
         // Only treat taps inside the drawn photo as add-a-face; ignore letterbox margins.
-        let p = imagePoint(fromDisplayPoint: location, imageSize: imageSize, displaySize: display)
+        let p = imagePoint(fromDisplayPoint: fit, imageSize: imageSize, displaySize: display)
         guard p.x >= 0, p.y >= 0, p.x <= imageSize.width, p.y <= imageSize.height else { return }
         queue.addManualFace(atImagePoint: p)
     }
@@ -560,30 +678,40 @@ private extension CGRect {
 /// `.highPriorityGesture` of the whole card), so a drag ON the marker adjusts the ellipse while a
 /// drag on the photo still triages the card.
 ///
-/// Geometry: the marker renders in DISPLAY space (from `faceOverlayRect`). Drag/resize accumulate in
-/// display space; on every change the resulting display rect is converted back to IMAGE coords via
-/// `imageRect` and pushed up through `onMove` so the obscured render and the saved blur stay in sync.
+/// Geometry: the marker renders in FIT-space (from `faceOverlayRect`, inside the card's zoom/pan
+/// transform). Drag/resize translations arrive in SCREEN-space points (a `scaleEffect` on the parent
+/// does not rescale a child gesture's `translation`), so they are divided by `zoom` to convert to
+/// fit-space before being applied — a finger drag of N points then moves the ellipse N screen-points
+/// at any zoom (build 31). On every change the resulting fit-space rect is converted back to IMAGE
+/// coords via `imageRect` and pushed up through `onMove` so the obscured render and the saved blur
+/// stay in sync.
 private struct ManualFaceMarker: View {
     let face: ReviewFace
     let imageSize: CGSize
     let display: CGSize
+    let zoom: CGFloat
     let onMove: (CGRect) -> Void
     let onRemove: () -> Void
 
-    /// Live drag translations applied on TOP of the face's current rect (display space), so the
-    /// marker tracks the finger smoothly without re-reading the model mid-gesture.
+    /// Live drag translations (SCREEN-space points) applied on TOP of the face's current rect, so the
+    /// marker tracks the finger smoothly without re-reading the model mid-gesture. Divided by `zoom`
+    /// in `displayRect` to convert to fit-space.
     @State private var moveBy: CGSize = .zero
     @State private var resizeBy: CGSize = .zero
 
     private static let handleSize: CGFloat = 28   // tap target for the resize corner; device-tunable
     private static let minSide: CGFloat = 24      // floor so the ellipse can't be dragged to nothing
 
-    /// The marker's current display rect = the model rect mapped to display, plus live drag deltas.
+    /// The marker's current fit-space rect = the model rect mapped to fit-space, plus the live drag
+    /// deltas converted from screen-space to fit-space (divided by `zoom`).
     private var displayRect: CGRect {
         let base = faceOverlayRect(faceRect: face.rect, imageSize: imageSize, in: display)
-        let w = max(Self.minSide, base.width + resizeBy.width)
-        let h = max(Self.minSide, base.height + resizeBy.height)
-        return CGRect(x: base.minX + moveBy.width, y: base.minY + moveBy.height, width: w, height: h)
+        let z = max(zoom, 0.001)
+        let mv = CGSize(width: moveBy.width / z, height: moveBy.height / z)
+        let rs = CGSize(width: resizeBy.width / z, height: resizeBy.height / z)
+        let w = max(Self.minSide, base.width + rs.width)
+        let h = max(Self.minSide, base.height + rs.height)
+        return CGRect(x: base.minX + mv.width, y: base.minY + mv.height, width: w, height: h)
     }
 
     var body: some View {

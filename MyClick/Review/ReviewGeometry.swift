@@ -38,6 +38,23 @@ func imageRect(fromDisplayRect r: CGRect, imageSize: CGSize, displaySize: CGSize
     return CGRect(x: origin.x, y: origin.y, width: r.width / scale, height: r.height / scale)
 }
 
+/// Inverse of the card's zoom/pan group transform `.scaleEffect(zoom, anchor: .center).offset(pan)`.
+///
+/// The whole card group (obscured image + face markers + manual ellipses) is scaled about its centre
+/// then offset by `pan`, so a fit-space display point `f` maps to the outer card point
+/// `card = centre + zoom * (f - centre) + pan` (scale first, then offset — matching the modifier
+/// order). A gesture attached to the OUTER, transformed card reports points in that outer space; this
+/// undoes the transform to recover the fit-scale display point, which the image mappings
+/// (`imagePoint`/`imageRect`/`faceOverlayRect`) then interpret as before. At zoom == 1, pan == .zero
+/// it is the identity. Pure + tested so the reverse-detect tap and manual-ellipse move/resize land on
+/// the correct image point at any zoom/pan.
+func fitPoint(fromCardPoint p: CGPoint, zoom: CGFloat, pan: CGSize, displaySize: CGSize) -> CGPoint {
+    guard zoom > 0 else { return p }
+    let cx = displaySize.width / 2, cy = displaySize.height / 2
+    return CGPoint(x: cx + (p.x - pan.width - cx) / zoom,
+                   y: cy + (p.y - pan.height - cy) / zoom)
+}
+
 /// Index of the face whose drawn rect contains the tapped display point, or nil. Topmost (last) wins
 /// on overlap by iterating in reverse.
 func faceIndex(atDisplayPoint p: CGPoint, imageSize: CGSize, displaySize: CGSize, faces: [ReviewFace]) -> Int? {

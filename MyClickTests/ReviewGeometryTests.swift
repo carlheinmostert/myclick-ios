@@ -75,4 +75,68 @@ final class ReviewGeometryTests: XCTestCase {
         XCTAssertEqual(back.width, faceRect.width, accuracy: 0.001)
         XCTAssertEqual(back.height, faceRect.height, accuracy: 0.001)
     }
+
+    // MARK: - fitPoint(fromCardPoint:) — inverse of the zoom/pan card transform
+    //
+    // The card content has `.scaleEffect(zoom, anchor: .center).offset(pan)` applied as a group.
+    // A gesture on the OUTER (transformed) card reports points in the card's outer space; this
+    // function inverts that transform back to the fit-scale display space the image mappings expect.
+
+    func test_fitPoint_identityWhenNotZoomed() {
+        let display = CGSize(width: 100, height: 100)
+        let p = CGPoint(x: 30, y: 70)
+        let fit = fitPoint(fromCardPoint: p, zoom: 1, pan: .zero, displaySize: display)
+        XCTAssertEqual(fit.x, 30, accuracy: 0.001)
+        XCTAssertEqual(fit.y, 70, accuracy: 0.001)
+    }
+
+    func test_fitPoint_centreIsFixedPointOfPureZoom() {
+        // With zoom only (no pan, anchor .center), the centre maps to itself.
+        let display = CGSize(width: 100, height: 200)
+        let fit = fitPoint(fromCardPoint: CGPoint(x: 50, y: 100), zoom: 2.5, pan: .zero, displaySize: display)
+        XCTAssertEqual(fit.x, 50, accuracy: 0.001)
+        XCTAssertEqual(fit.y, 100, accuracy: 0.001)
+    }
+
+    func test_fitPoint_invertsKnownZoomAndPan() {
+        // display 100x100, centre (50,50). zoom 2, pan (10, -6).
+        // Forward: card = centre + zoom*(fit - centre) + pan.
+        // Take fit = (40, 60): card = 50 + 2*(40-50) + 10 = 40 ; 50 + 2*(60-50) - 6 = 64.
+        let display = CGSize(width: 100, height: 100)
+        let fit = fitPoint(fromCardPoint: CGPoint(x: 40, y: 64), zoom: 2, pan: CGSize(width: 10, height: -6), displaySize: display)
+        XCTAssertEqual(fit.x, 40, accuracy: 0.001)
+        XCTAssertEqual(fit.y, 60, accuracy: 0.001)
+    }
+
+    func test_fitPoint_roundTripsThroughForwardTransform() {
+        // fit -> card (forward) -> fit (inverse) returns the original.
+        let display = CGSize(width: 120, height: 240)
+        let zoom: CGFloat = 3.1
+        let pan = CGSize(width: -18, height: 27)
+        let fitIn = CGPoint(x: 33, y: 190)
+        let centre = CGPoint(x: display.width / 2, y: display.height / 2)
+        let card = CGPoint(x: centre.x + zoom * (fitIn.x - centre.x) + pan.width,
+                           y: centre.y + zoom * (fitIn.y - centre.y) + pan.height)
+        let back = fitPoint(fromCardPoint: card, zoom: zoom, pan: pan, displaySize: display)
+        XCTAssertEqual(back.x, fitIn.x, accuracy: 0.001)
+        XCTAssertEqual(back.y, fitIn.y, accuracy: 0.001)
+    }
+
+    func test_fitPoint_thenImagePoint_composesToImageCoords() {
+        // The real pipeline: card-space tap -> fit-space -> image coords, while zoomed.
+        // 100x200 image scaledToFit in 100x100 -> scale 0.5, x-offset 25.
+        // Choose a fit point at the image centre (50,50) which maps to image (50,100).
+        let imageSize = CGSize(width: 100, height: 200)
+        let display = CGSize(width: 100, height: 100)
+        let zoom: CGFloat = 2
+        let pan = CGSize(width: 8, height: -4)
+        let centre = CGPoint(x: display.width / 2, y: display.height / 2)
+        let fitTarget = CGPoint(x: 50, y: 50)
+        let card = CGPoint(x: centre.x + zoom * (fitTarget.x - centre.x) + pan.width,
+                           y: centre.y + zoom * (fitTarget.y - centre.y) + pan.height)
+        let fit = fitPoint(fromCardPoint: card, zoom: zoom, pan: pan, displaySize: display)
+        let img = imagePoint(fromDisplayPoint: fit, imageSize: imageSize, displaySize: display)
+        XCTAssertEqual(img.x, 50, accuracy: 0.001)
+        XCTAssertEqual(img.y, 100, accuracy: 0.001)
+    }
 }
