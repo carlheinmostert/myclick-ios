@@ -1,0 +1,214 @@
+// MyClick/Review/ZoomableImageView.swift
+import SwiftUI
+import UIKit
+
+/// A native `UIScrollView` + `UIImageView` that renders the current obscured review card and gives it
+/// the Apple-Photos zoom/pan feel (build 42): pinch-zoom with rubber-band, momentum pan, double-tap to
+/// toggle fit <-> ~2.5x centred on the tap. It replaces the old hand-rolled SwiftUI
+/// `scaleEffect(zoom)/offset(pan)/clampPan` card, which slipped past the top edge and felt jarring.
+///
+/// At `minimumZoomScale == 1` the image aspect-fits the card; `maximumZoomScale == 5` (spec §2/§7).
+/// The scroll view centres the image via the standard `scrollViewDidZoom` content-inset trick, so a
+/// letterboxed or partly-zoomed photo always sits centred rather than pinned to a corner.
+///
+/// It PUBLISHES the live geometry back to SwiftUI through `@Binding var transform`: the image view's
+/// frame in the card's coordinate space plus the current zoom scale, updated on every zoom/scroll. The
+/// SwiftUI marker overlay reads that to stay glued to the photo; the rest of the review UI reads
+/// `zoomScale` for zoom-mode (fade the triage controls, show the reset button). `resetToken` lets
+/// SwiftUI command a fit reset (the top-right reset-zoom button / a jump to another card).
+struct ZoomableImageView: UIViewRepresentable {
+    /// The obscured card render (the cached image ReviewView already computes). At fit it is pixel-
+    /// identical to what every other path shows.
+    let image: CGImage
+    /// The image's intrinsic pixel size (top-left origin), published in the transform for the overlay.
+    let imageSize: CGSize
+    /// The deepest pinch-in. Spec §2/§7: 5x.
+    let maxZoom: CGFloat
+    /// The zoom level a double-tap toggles to (centred on the tap), and fit otherwise.
+    let doubleTapZoom: CGFloat
+    /// Live geometry published back to SwiftUI for the overlay + zoom-mode UI.
+    @Binding var transform: ScrollTransform
+    /// Bump to command a fit reset (reset-zoom button, jump-to-card). The coordinator animates to fit
+    /// when this changes.
+    let resetToken: Int
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIView(context: Context) -> UIScrollView {
+        let scroll = UIScrollView()
+        scroll.delegate = context.coordinator
+        scroll.minimumZoomScale = 1
+        scroll.maximumZoomScale = maxZoom
+        scroll.bouncesZoom = true
+        scroll.showsHorizontalScrollIndicator = false
+        scroll.showsVerticalScrollIndicator = false
+        scroll.contentInsetAdjustmentBehavior = .never
+        scroll.backgroundColor = .clear
+        scroll.decelerationRate = .normal
+
+        // The image view's FRAME is sized to the aspect-fit rect (not the whole card) and the bitmap
+        // fills it (scaleToFill), so `imageView.frame` IS the drawn image at zoom 1. The scroll then
+        // scales/offsets that frame; the overlay maps straight through it. This is the canonical
+        // Apple-Photos pattern and keeps `drawnImageFrameInScroll` a trivial coordinate conversion.
+        let imageView = UIImageView(image: UIImage(cgImage: image))
+        imageView.contentMode = .scaleToFill
+        imageView.isUserInteractionEnabled = true
+        scroll.addSubview(imageView)
+        context.coordinator.imageView = imageView
+        context.coordinator.scrollView = scroll
+
+        // Double-tap toggles fit <-> doubleTapZoom centred on the tap, native + animated.
+        let doubleTap = UITapGestureRecognizer(target: context.coordinator,
+                                               action: #selector(Coordinator.handleDoubleTap(_:)))
+        doubleTap.numberOfTapsRequired = 2
+        scroll.addGestureRecognizer(doubleTap)
+        context.coordinator.doubleTap = doubleTap
+
+        return scroll
+    }
+
+    func updateUIView(_ scroll: UIScrollView, context: Context) {
+        scroll.maximumZoomScale = maxZoom
+        // Swap the bitmap if the obscured render changed (toggle / manual edit / new card). Replacing
+        // the image keeps the current zoom unless the IMAGE IDENTITY changed (new card), which the
+        // coordinator detects to reset to fit.
+        context.coordinator.update(parent: self, image: image, imageSize: imageSize,
+                                   doubleTapZoom: doubleTapZoom, resetToken: resetToken)
+    }
+
+    final class Coordinator: NSObject, UIScrollViewDelegate {
+        private var parent: ZoomableImageView
+        weak var scrollView: UIScrollView?
+        var imageView: UIImageView?
+        var doubleTap: UITapGestureRecognizer?
+
+        private var lastResetToken: Int
+        private var lastImageSize: CGSize = .zero
+        private var lastBoundsSize: CGSize = .zero
+        /// The double-tap target scale, refreshed from the representable on every `updateUIView` so the
+        /// gesture handler always sees the latest value.
+        private var doubleTapZoom: CGFloat
+
+        init(_ parent: ZoomableImageView) {
+            self.parent = parent
+            self.lastResetToken = parent.resetToken
+            self.doubleTapZoom = parent.doubleTapZoom
+        }
+
+        /// Called from `updateUIView`. Swaps the bitmap, relays out on a size/image change, and honours
+        /// a reset-token bump by animating back to fit. Also refreshes the published binding target so
+        /// the async `publish` writes to the current binding.
+        func update(parent: ZoomableImageView, image: CGImage, imageSize: CGSize, doubleTapZoom: CGFloat, resetToken: Int) {
+            self.parent = parent
+            self.doubleTapZoom = doubleTapZoom
+            guard let scroll = scrollView, let imageView = imageView else { return }
+
+            let imageChanged = imageView.image?.cgImage !== image
+            if imageChanged { imageView.image = UIImage(cgImage: image) }
+
+            // A new CARD (image size change) or the first layout resets to fit. A pure obscured-render
+            // swap at the SAME size (toggle / manual edit) keeps the current zoom.
+            let sizeChanged = imageSize != lastImageSize
+            let boundsChanged = scroll.bounds.size != lastBoundsSize
+
+            if sizeChanged || boundsChanged {
+                lastImageSize = imageSize
+                lastBoundsSize = scroll.bounds.size
+                layoutForFit(scroll: scroll, imageView: imageView)
+            }
+
+            if resetToken != lastResetToken {
+                lastResetToken = resetToken
+                scroll.setZoomScale(1, animated: true)
+                // Re-centre after the reset settles; scrollViewDidZoom also fires during the animation.
+            }
+
+            publish()
+        }
+
+        /// Size the image view's frame to the aspect-fit rect of the bitmap inside the card and pin the
+        /// zoom to 1. Because the image view fills its frame (scaleToFill) and the frame IS the
+        /// aspect-fit rect, `imageView.frame` is the drawn image. The content size is the same rect; the
+        /// centring inset then floats it centred in the viewport.
+        private func layoutForFit(scroll: UIScrollView, imageView: UIImageView) {
+            scroll.setZoomScale(1, animated: false)
+            scroll.contentInset = .zero
+            let bounds = scroll.bounds.size
+            guard bounds.width > 0, bounds.height > 0 else { return }
+            let fit = aspectFitRect(imageSize: lastImageSize, in: bounds)
+            imageView.frame = CGRect(origin: .zero, size: fit.size)
+            scroll.contentSize = fit.size
+            centreContent(scroll)
+        }
+
+        // MARK: UIScrollViewDelegate
+
+        func viewForZooming(in scrollView: UIScrollView) -> UIView? { imageView }
+
+        func scrollViewDidZoom(_ scrollView: UIScrollView) {
+            centreContent(scrollView)
+            publish()
+        }
+
+        func scrollViewDidScroll(_ scrollView: UIScrollView) {
+            publish()
+        }
+
+        func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
+            publish()
+        }
+
+        /// Standard content-inset centring: when the (zoomed) content is smaller than the viewport on
+        /// an axis, inset it so it sits centred rather than pinned to a corner.
+        private func centreContent(_ scroll: UIScrollView) {
+            let viewport = scroll.bounds.size
+            let content = scroll.contentSize
+            let insetX = max(0, (viewport.width - content.width) / 2)
+            let insetY = max(0, (viewport.height - content.height) / 2)
+            scroll.contentInset = UIEdgeInsets(top: insetY, left: insetX, bottom: insetY, right: insetX)
+        }
+
+        /// The DRAWN image's frame in the SCROLL's bounds (card) coordinate space. Because the image
+        /// view fills its frame and that frame is the aspect-fit rect, `imageView.frame` (reported in
+        /// content coordinates, already scaled by the live zoom) IS the drawn image; converting to the
+        /// scroll's bounds is just `-contentOffset + contentInset`. This folds in zoom, pan, and the
+        /// centring insets — exactly what the overlay needs.
+        private func drawnImageFrameInScroll(_ scroll: UIScrollView, _ imageView: UIImageView) -> CGRect {
+            let ivFrame = imageView.frame   // content-space, scaled by zoomScale
+            return CGRect(x: ivFrame.minX - scroll.contentOffset.x + scroll.contentInset.left,
+                          y: ivFrame.minY - scroll.contentOffset.y + scroll.contentInset.top,
+                          width: ivFrame.width, height: ivFrame.height)
+        }
+
+        /// Publish the live transform to SwiftUI. The overlay reads `imageFrameInCard`; the UI reads
+        /// `zoomScale`. Coalesced through SwiftUI's binding so a no-op publish is cheap.
+        func publish() {
+            guard let scroll = scrollView, let imageView = imageView, lastImageSize.width > 0 else { return }
+            let frame = drawnImageFrameInScroll(scroll, imageView)
+            let t = ScrollTransform(imageFrameInCard: frame, imageSize: lastImageSize, zoomScale: scroll.zoomScale)
+            if t != parent.transform {
+                // Mutate on the next runloop tick to avoid "modifying state during view update" when
+                // publish() is reached synchronously from a layout pass.
+                DispatchQueue.main.async { [weak self] in self?.parent.transform = t }
+            }
+        }
+
+        @objc func handleDoubleTap(_ gr: UITapGestureRecognizer) {
+            guard let scroll = scrollView else { return }
+            if scroll.zoomScale > scroll.minimumZoomScale + 0.001 {
+                scroll.setZoomScale(scroll.minimumZoomScale, animated: true)
+            } else {
+                let target = min(scroll.maximumZoomScale, doubleTapZoom)
+                let point = gr.location(in: imageView)
+                scroll.zoom(to: zoomRect(scroll: scroll, scale: target, center: point), animated: true)
+            }
+        }
+
+        /// The content rect to zoom to so `center` (in image-view coords) ends up centred at `scale`.
+        private func zoomRect(scroll: UIScrollView, scale: CGFloat, center: CGPoint) -> CGRect {
+            let size = CGSize(width: scroll.bounds.width / scale, height: scroll.bounds.height / scale)
+            return CGRect(x: center.x - size.width / 2, y: center.y - size.height / 2,
+                          width: size.width, height: size.height)
+        }
+    }
+}
