@@ -1,5 +1,6 @@
 import SwiftUI
 import CoreGraphics
+import QuartzCore
 import RecognitionKit
 
 /// Owns the live camera, the shared detect-blur trunk, and the shutter path.
@@ -25,18 +26,27 @@ final class ViewfinderModel: NSObject, ObservableObject {
 
     // MARK: Temporal stabilization of the live recognised-face boxes
     //
-    // Vision hands back a slightly different rect every frame even for a still face, so the raw coral
-    // outline buzzes. We smooth it with a pure EMA + flicker tolerance (FaceStabilizer). The overlay
-    // draws these smoothed rects DIRECTLY — there is deliberately no SwiftUI `.animation` chasing the
-    // values, since the EMA already eases them and a chasing animation would double-lag.
+    // Vision hands back a slightly different rect every frame even for a still face, so the raw
+    // outline buzzes. We smooth it with a pure One-Euro filter + flicker tolerance (FaceStabilizer):
+    // a low-pass whose cutoff ADAPTS to speed, so the box is rock-steady when the face is still (kills
+    // jitter) and opens up when the face actually moves (no lag on real motion). The overlay draws
+    // these smoothed rects DIRECTLY — there is deliberately no SwiftUI `.animation` chasing the
+    // values, since the filter already eases them and a chasing animation would double-lag.
     private let stabilizer = FaceStabilizer()
     private var stabilized: [StabilizedFace] = []      // carried across frames (main thread only)
-    /// EMA weight toward each frame's new detection (0 = frozen, 1 = snap to raw). ~0.3 is calm: the
-    /// box eases without visible lag. Device-tunable.
-    private let stabilizeAlpha: CGFloat = 0.3
+    /// One-Euro tunables (minCutoff / beta / dCutoff). Defaults bias HEAVY (calm) per device feedback;
+    /// device-tunable in `OneEuroParams`.
+    private let stabilizeParams = OneEuroParams.default
     /// How many consecutive undetected frames a box survives before it's dropped — damps the
     /// detect/no-detect flicker. ~2 frames. Device-tunable.
     private let stabilizeMaxMisses: Int = 2
+    /// Wall-clock arrival time of the previous processed frame, for the One-Euro `dt`. The camera
+    /// hands us bare CGImages (no presentation timestamp), so we time arrival on the main thread where
+    /// `stabilized` lives. `nil` until the first frame; the first dt falls back to `fallbackDt`.
+    private var lastFrameClock: CFTimeInterval?
+    /// Fallback frame delta when no real interval is available (first frame) or the measured delta is
+    /// nonsensical (<= 0, or a long stall after backgrounding). ~1/15s matches the throttled frame rate.
+    private let fallbackDt: CGFloat = 1.0 / 15.0
 
     @MainActor
     init(threshold: Double = RecognitionConfig.matchThreshold, store: RosterStore = RosterStore()) {
@@ -115,6 +125,19 @@ extension ViewfinderModel: CameraSessionDelegate {
         let result = processor.process(frame, roster: currentRoster())
         DispatchQueue.main.async {
             self.displayImage = result?.image
+            // Real frame delta for the One-Euro cutoffs (deterministic step still owns the math; we
+            // only supply `dt`). Measured from wall-clock arrival on the main thread; first frame and
+            // any nonsensical delta (<= 0, or a long stall e.g. after backgrounding) fall back to
+            // `fallbackDt`. Cap at 0.5s so a stall doesn't momentarily over-open the cutoff.
+            let now = CACurrentMediaTime()
+            let dt: CGFloat
+            if let last = self.lastFrameClock {
+                let raw = CGFloat(now - last)
+                dt = (raw > 0 && raw <= 0.5) ? raw : self.fallbackDt
+            } else {
+                dt = self.fallbackDt
+            }
+            self.lastFrameClock = now
             // Temporally smooth the boxes (main thread, where `stabilized` lives). On a nil/failed
             // frame we step with EMPTY detections rather than clearing outright, so the markers AGE
             // OUT over `maxMisses` frames instead of blinking off on a single dropped frame — the
@@ -122,7 +145,8 @@ extension ViewfinderModel: CameraSessionDelegate {
             let detections = result?.recognised ?? []
             self.stabilized = self.stabilizer.step(previous: self.stabilized,
                                                    detections: detections,
-                                                   alpha: self.stabilizeAlpha,
+                                                   dt: dt,
+                                                   params: self.stabilizeParams,
                                                    maxMisses: self.stabilizeMaxMisses)
             self.recognisedFaces = self.stabilized.map(\.recognised)
         }
