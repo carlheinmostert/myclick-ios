@@ -1,17 +1,21 @@
 import SwiftUI
 
-/// Coral trim that rides ON the shutter's TOP contour (CHANGE 3). Instead of a full 180deg
-/// semicircle through the shutter's equator, it draws a concentric CAP over the top: the flat lines
-/// run in from the screen edges to two endpoints sitting ABOVE the shutter centre (near the top),
-/// then a concentric arc caps over the top between them. The flat lines are tangent near the top, so
-/// the line hugs the upper contour rather than cutting across the middle. Drawn as a Shape so it can
-/// be stroked as an overlay with `.allowsHitTesting(false)`; it never blocks the shutter tap.
+/// Coral trim that rides ON the shutter's TOP contour as ONE continuous contour (FIX 1). It is a
+/// SINGLE unbroken path: a flat line from the left screen edge to the LEFT cap endpoint, a concentric
+/// arc OVER THE TOP of the shutter to the RIGHT cap endpoint, then a flat line out to the right screen
+/// edge. There is no separate `move` after the arc (which previously detached the arc from the flats
+/// and produced the floating cap + the line-across-the-button fault). The flats sit at exactly the
+/// endpoints' y (`flatY`), so they meet the arc tangentially with no gap, and the path never reaches
+/// `center.y` — so it never crosses the button's equator. Drawn as a Shape so it can be stroked as an
+/// overlay with `.allowsHitTesting(false)`; it never blocks the shutter tap.
 ///
 /// Geometry is device-tunable (exact placement is dialled in on device):
 /// - `center` is the shutter centre (rect midX, midY from the resolved anchor).
 /// - `radius` is the shutter's radius (rect.width / 2).
 /// - `gap` is a small concentric offset above the shutter rim (~6).
-/// - `capHalfAngle` is how far around the top the cap spans from vertical (~55deg); larger = wider cap.
+/// - `capHalfAngle` is how far around the top the cap spans from vertical (~62deg); larger = wider,
+///   flatter-riding cap (the flats sit higher, hugging the upper contour). Kept < 90 so the endpoints
+///   stay ABOVE the equator (flatY < center.y) and the flats never descend onto the button.
 /// Captures the shutter button's actual on-screen frame so the coral trim can anchor to it rather
 /// than a guessed offset (CHANGE 3) — the same anchorPreference -> overlay-coordinate-space pattern
 /// ReviewView uses for the folder/trash targets. The shutter Button tags itself with an
@@ -23,35 +27,45 @@ private struct ShutterCenterKey: PreferenceKey {
     }
 }
 
-private struct ShutterTrim: Shape {
+struct ShutterTrim: Shape {
     var center: CGPoint
     var radius: CGFloat
-    var gap: CGFloat = 6
-    var capHalfAngle: CGFloat = 55   // degrees from vertical that the cap spans on each side
+    var gap: CGFloat = 6              // concentric offset above the shutter rim (device-tunable)
+    var capHalfAngle: CGFloat = 62    // degrees from vertical that the cap spans on each side (device-tunable)
 
     func path(in rect: CGRect) -> Path {
         var p = Path()
         let ringR = radius + gap
         let capRad = capHalfAngle * .pi / 180
-        // Cap endpoints sit ABOVE the centre, near the shutter top: y = center.y - ringR*cos(half),
-        // x = center.x -/+ ringR*sin(half). The flat lines run from the screen edges to these
-        // endpoints at that (raised) height, so they ride near the top contour, not the equator.
-        let flatY = center.y - ringR * cos(capRad)
-        let leftEnd = CGPoint(x: center.x - ringR * sin(capRad), y: flatY)
-        let rightEnd = CGPoint(x: center.x + ringR * sin(capRad), y: flatY)
-        // Left flat segment from the screen edge to the left cap endpoint.
+        // The cap endpoints sit ABOVE the centre, near the shutter top:
+        //   x = center.x -/+ ringR*sin(capHalfAngle),  y = center.y - ringR*cos(capHalfAngle).
+        // The flat lines run in from the screen edges at EXACTLY that y (`flatY`) and END exactly at
+        // those x's, so each flat meets the arc tangentially with no gap. Because capHalfAngle < 90,
+        // cos > 0 so flatY < center.y: the whole contour stays above the button's equator and never
+        // crosses it.
+        let cosHalf = cos(capRad)
+        let sinHalf = sin(capRad)
+        let flatY = center.y - ringR * cosHalf
+        let leftEnd = CGPoint(x: center.x - ringR * sinHalf, y: flatY)
+        let rightEnd = CGPoint(x: center.x + ringR * sinHalf, y: flatY)
+        // ONE continuous path: left-edge flat -> left endpoint -> arc over the TOP -> right endpoint
+        // -> right-edge flat. No `move` after the first, so it is a single unbroken contour.
         p.move(to: CGPoint(x: rect.minX, y: flatY))
         p.addLine(to: leftEnd)
-        // Concentric cap over the TOP between the endpoints. In SwiftUI's y-down space, sweeping with
-        // clockwise=false from (180 + capHalfAngle) to (-capHalfAngle) passes over the top (through
-        // 270deg = the topmost point, y < center.y), so the cap bulges UP and hugs the shutter top.
+        // Concentric arc over the TOP between the endpoints. In the view's y-DOWN space, `addArc`
+        // places its start point at (center + ringR*(cos(start), sin(start))). For that start point to
+        // land EXACTLY on `leftEnd = (cx - ringR*sin(cap), cy - ringR*cos(cap))` we need
+        // start = 270deg - capHalfAngle (and end = 270deg + capHalfAngle lands on `rightEnd`) — so no
+        // spoke is inserted between the flat and the arc. The topmost point is at 270deg, which lies
+        // BETWEEN start and end; in this y-down space `clockwise: false` sweeps the SHORT way through
+        // 270deg (up-left -> top -> up-right) so the arc bulges UP and never reaches center.y.
+        // (`clockwise: true` would sweep the long way UNDER the button — confirmed by ShutterTrimTests.)
         p.addArc(center: center,
                  radius: ringR,
-                 startAngle: .degrees(180 + Double(capHalfAngle)),
-                 endAngle: .degrees(-Double(capHalfAngle)),
+                 startAngle: .degrees(270 - Double(capHalfAngle)),
+                 endAngle: .degrees(270 + Double(capHalfAngle)),
                  clockwise: false)
-        // Right flat segment from the right cap endpoint to the screen edge.
-        p.move(to: rightEnd)
+        // Right flat segment continues from the right endpoint out to the screen edge — same subpath.
         p.addLine(to: CGPoint(x: rect.maxX, y: flatY))
         return p
     }
