@@ -16,6 +16,19 @@ import UIKit
 /// SwiftUI marker overlay reads that to stay glued to the photo; the rest of the review UI reads
 /// `zoomScale` for zoom-mode (fade the triage controls, show the reset button). `resetToken` lets
 /// SwiftUI command a fit reset (the top-right reset-zoom button / a jump to another card).
+///
+/// GESTURE OWNERSHIP (build 43). The single hard rule: NOTHING full-area and hit-testing may sit above
+/// the scroll view, or it swallows the pinch and zoom dies (build 42's regression). So pinch / pan /
+/// double-tap stay the scroll view's own NATIVE recognisers, always enabled. The single-tap (face
+/// toggle / reverse-detect / deselect) and the single-finger triage SWIPE (save / discard / skip / undo)
+/// are added here as COEXISTING UIKit recognisers ON the scroll view, coordinated by this view's
+/// `Coordinator` acting as `UIGestureRecognizerDelegate`:
+///  - the TAP fires only on a non-double tap and never blocks pinch/pan;
+///  - the TRIAGE PAN is single-finger (`maximumNumberOfTouches = 1`), declares
+///    `shouldRecognizeSimultaneouslyWith == true` so the 2-finger pinch is never blocked, and only ACTS
+///    while `zoomScale == 1` (it is disabled the moment the card is zoomed, so the scroll view's own pan
+///    takes over). It reports live translation to SwiftUI so the drag preview tracks the finger, and on
+///    end hands the release offset to the existing commit path so the exit animation continues from it.
 struct ZoomableImageView: UIViewRepresentable {
     /// The obscured card render (the cached image ReviewView already computes). At fit it is pixel-
     /// identical to what every other path shows.
@@ -31,6 +44,19 @@ struct ZoomableImageView: UIViewRepresentable {
     /// Bump to command a fit reset (reset-zoom button, jump-to-card). The coordinator animates to fit
     /// when this changes.
     let resetToken: Int
+    /// A single tap on the photo, in the scroll view's BOUNDS (card) coordinate space. ReviewView maps
+    /// it to image-px through the published transform and routes face toggle / reverse-detect / deselect.
+    /// Fires only when the tap is NOT part of a double-tap (the double-tap is required to fail first).
+    var onTap: (CGPoint) -> Void = { _ in }
+    /// Live single-finger triage translation (card space), reported on every change while at fit. Drives
+    /// the SwiftUI drag preview (save fold / discard pixelation / drag offset).
+    var onTriageChanged: (CGSize) -> Void = { _ in }
+    /// The triage gesture ended at fit; the value is the RELEASE translation. ReviewView commits the
+    /// resolved action seeded with this offset so the exit animation continues from where the finger let
+    /// go (the swipe path matches the button path otherwise).
+    var onTriageEnded: (CGSize) -> Void = { _ in }
+    /// The triage gesture was cancelled (e.g. a pinch began mid-drag). ReviewView springs the drag back.
+    var onTriageCancelled: () -> Void = {}
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -64,6 +90,31 @@ struct ZoomableImageView: UIViewRepresentable {
         scroll.addGestureRecognizer(doubleTap)
         context.coordinator.doubleTap = doubleTap
 
+        // Single tap (build 43): face toggle / reverse-detect / deselect. Required to wait for the
+        // double-tap to FAIL so a double-tap-zoom doesn't also fire a single tap. Its delegate lets it
+        // coexist with the scroll view's own recognisers; it does not block pinch/pan.
+        let singleTap = UITapGestureRecognizer(target: context.coordinator,
+                                               action: #selector(Coordinator.handleSingleTap(_:)))
+        singleTap.numberOfTapsRequired = 1
+        singleTap.require(toFail: doubleTap)
+        singleTap.delegate = context.coordinator
+        scroll.addGestureRecognizer(singleTap)
+        context.coordinator.singleTap = singleTap
+
+        // Triage swipe (build 43): a single-finger pan ADDED to the scroll view (NOT a SwiftUI overlay,
+        // which would have to sit full-area above the scroll view and would swallow the pinch — the
+        // build-42 regression). `maximumNumberOfTouches = 1` keeps it 1-finger so it never collides with
+        // the 2-finger pinch; its delegate returns `shouldRecognizeSimultaneouslyWith == true` so the
+        // pinch is never blocked, and the recogniser only ACTS while `zoomScale == 1` (see the handler,
+        // which bails when zoomed and lets the scroll view's own pan run). It reports live translation to
+        // SwiftUI and, on end, hands the release offset to ReviewView's commit path.
+        let triagePan = UIPanGestureRecognizer(target: context.coordinator,
+                                               action: #selector(Coordinator.handleTriagePan(_:)))
+        triagePan.maximumNumberOfTouches = 1
+        triagePan.delegate = context.coordinator
+        scroll.addGestureRecognizer(triagePan)
+        context.coordinator.triagePan = triagePan
+
         return scroll
     }
 
@@ -76,11 +127,16 @@ struct ZoomableImageView: UIViewRepresentable {
                                    doubleTapZoom: doubleTapZoom, resetToken: resetToken)
     }
 
-    final class Coordinator: NSObject, UIScrollViewDelegate {
+    final class Coordinator: NSObject, UIScrollViewDelegate, UIGestureRecognizerDelegate {
         private var parent: ZoomableImageView
         weak var scrollView: UIScrollView?
         var imageView: UIImageView?
         var doubleTap: UITapGestureRecognizer?
+        var singleTap: UITapGestureRecognizer?
+        var triagePan: UIPanGestureRecognizer?
+        /// True between a triage pan's first reported translation and its end/cancel, so a pinch that
+        /// begins mid-drag can cancel the in-flight triage exactly once (without re-cancelling).
+        private var triageActive = false
 
         private var lastResetToken: Int
         private var lastImageSize: CGSize = .zero
@@ -209,6 +265,53 @@ struct ZoomableImageView: UIViewRepresentable {
             let size = CGSize(width: scroll.bounds.width / scale, height: scroll.bounds.height / scale)
             return CGRect(x: center.x - size.width / 2, y: center.y - size.height / 2,
                           width: size.width, height: size.height)
+        }
+
+        // MARK: single tap + triage swipe (build 43)
+
+        /// A single tap on the photo. Forwards the tap point in the scroll view's BOUNDS (card) space;
+        /// ReviewView maps it to image-px and routes the face toggle / reverse-detect / deselect. The
+        /// SwiftUI marker overlay sits above and consumes taps that land on a manual ellipse / handle
+        /// FIRST (its hit area is the marker shape only, never full-area), so only empty-area and
+        /// detected-marker taps reach here.
+        @objc func handleSingleTap(_ gr: UITapGestureRecognizer) {
+            guard let scroll = scrollView else { return }
+            parent.onTap(gr.location(in: scroll))
+        }
+
+        /// The single-finger triage swipe. Acts only at FIT (`zoomScale == 1`); when zoomed it does
+        /// nothing here and the scroll view's own pan moves the photo. Reports live translation so the
+        /// SwiftUI drag preview tracks the finger, and hands the release offset to ReviewView on end so
+        /// the exit animation continues from where the finger let go.
+        @objc func handleTriagePan(_ gr: UIPanGestureRecognizer) {
+            guard let scroll = scrollView else { return }
+            // Only triage at fit. When zoomed, the scroll view pans; we report nothing.
+            guard scroll.zoomScale <= scroll.minimumZoomScale + 0.001 else { return }
+            let t = gr.translation(in: scroll)
+            let offset = CGSize(width: t.x, height: t.y)
+            switch gr.state {
+            case .began, .changed:
+                triageActive = true
+                parent.onTriageChanged(offset)
+            case .ended:
+                if triageActive { parent.onTriageEnded(offset) }
+                triageActive = false
+            case .cancelled, .failed:
+                if triageActive { parent.onTriageCancelled() }
+                triageActive = false
+            default:
+                break
+            }
+        }
+
+        // MARK: UIGestureRecognizerDelegate
+
+        /// Let the tap and the triage pan coexist with the scroll view's OWN recognisers (pinch, the
+        /// scroll's pan, double-tap) — critically with the PINCH, so a 2-finger pinch is never blocked by
+        /// the 1-finger triage pan. Returning true here is what keeps native zoom alive.
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+            true
         }
     }
 }
