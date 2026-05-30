@@ -47,7 +47,6 @@ struct ShutterTrim: Shape {
         let sinHalf = sin(capRad)
         let flatY = center.y - ringR * cosHalf
         let leftEnd = CGPoint(x: center.x - ringR * sinHalf, y: flatY)
-        let rightEnd = CGPoint(x: center.x + ringR * sinHalf, y: flatY)
         // ONE continuous path: left-edge flat -> left endpoint -> arc over the TOP -> right endpoint
         // -> right-edge flat. No `move` after the first, so it is a single unbroken contour.
         p.move(to: CGPoint(x: rect.minX, y: flatY))
@@ -55,8 +54,10 @@ struct ShutterTrim: Shape {
         // Concentric arc over the TOP between the endpoints. In the view's y-DOWN space, `addArc`
         // places its start point at (center + ringR*(cos(start), sin(start))). For that start point to
         // land EXACTLY on `leftEnd = (cx - ringR*sin(cap), cy - ringR*cos(cap))` we need
-        // start = 270deg - capHalfAngle (and end = 270deg + capHalfAngle lands on `rightEnd`) — so no
-        // spoke is inserted between the flat and the arc. The topmost point is at 270deg, which lies
+        // start = 270deg - capHalfAngle (and end = 270deg + capHalfAngle lands on the mirror-image
+        // right endpoint at (cx + ringR*sin(cap), flatY)) — so no spoke is inserted between the flat
+        // and the arc; the right flat then runs from that endpoint out to rect.maxX. The topmost
+        // point is at 270deg, which lies
         // BETWEEN start and end; in this y-down space `clockwise: false` sweeps the SHORT way through
         // 270deg (up-left -> top -> up-right) so the arc bulges UP and never reaches center.y.
         // (`clockwise: true` would sweep the long way UNDER the button — confirmed by ShutterTrimTests.)
