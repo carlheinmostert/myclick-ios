@@ -16,13 +16,15 @@ final class ReviewQueue: ObservableObject {
 
     private let obscurer: ImageObscuring
     private let saver: PhotoSaving
+    private let manualCapture: ManualFaceCapture
 
     private enum Disposition { case discarded, skipped }
     private var lastDispatched: (item: ReviewItem, disposition: Disposition)?
 
-    init(obscurer: ImageObscuring, saver: PhotoSaving) {
+    init(obscurer: ImageObscuring, saver: PhotoSaving, manualCapture: ManualFaceCapture = ManualFaceCapture()) {
         self.obscurer = obscurer
         self.saver = saver
+        self.manualCapture = manualCapture
     }
 
     var current: ReviewItem? { items.indices.contains(currentIndex) ? items[currentIndex] : nil }
@@ -37,6 +39,32 @@ final class ReviewQueue: ObservableObject {
     func toggleFace(_ index: Int) {
         guard items.indices.contains(currentIndex), items[currentIndex].faces.indices.contains(index) else { return }
         items[currentIndex].faces[index].isHidden.toggle()
+    }
+
+    /// Reverse-detect a face at `imagePoint` (image pixel coords) on the current card's in-memory
+    /// original and append the resulting hidden, blur-only `ReviewFace`. The human backstop for a
+    /// missed face (step F): a tap ALWAYS adds a blur (fail-closed tier chain guarantees it). No
+    /// embeddings are computed; nothing is written to disk.
+    func addManualFace(atImagePoint imagePoint: CGPoint) {
+        guard items.indices.contains(currentIndex) else { return }
+        let face = manualCapture.face(atImagePoint: imagePoint, in: items[currentIndex].original)
+        items[currentIndex].faces.append(face)
+    }
+
+    /// Move/resize a MANUAL face by id (live drag from the review overlay). Detected faces are not
+    /// adjustable — their outline is precise — so a non-manual id is a no-op.
+    func updateManualFace(id: UUID, rect: CGRect) {
+        guard items.indices.contains(currentIndex),
+              let i = items[currentIndex].faces.firstIndex(where: { $0.id == id }),
+              items[currentIndex].faces[i].source == .manual else { return }
+        items[currentIndex].faces[i].rect = rect
+    }
+
+    /// Remove a face by id (an accidental manual add is undoable by removing it, like toggling a
+    /// detected marker reveals it).
+    func removeFace(id: UUID) {
+        guard items.indices.contains(currentIndex) else { return }
+        items[currentIndex].faces.removeAll { $0.id == id }
     }
 
     /// Point the review card at the item at `index` (carousel scrub / tap). Clamps to a valid index;

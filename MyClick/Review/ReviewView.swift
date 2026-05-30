@@ -255,15 +255,27 @@ struct ReviewView: View {
                             .opacity(amount * sel.blend)
                     }
                 }
-                // face markers
-                ForEach(Array(item.faces.enumerated()), id: \.element.id) { _, face in
-                    let r = faceOverlayRect(faceRect: face.rect,
-                                            imageSize: CGSize(width: item.original.width, height: item.original.height),
-                                            in: display)
-                    RoundedRectangle(cornerRadius: 6)
-                        .stroke(face.isHidden ? Color.white.opacity(0.7) : Color.green, lineWidth: 2)
-                        .frame(width: r.width, height: r.height)
-                        .position(x: r.midX, y: r.midY)
+                // face markers. Detected faces show a plain outline (toggle by tapping). MANUAL faces
+                // (the human backstop, step F) get an interactive marker: drag the body to reposition,
+                // drag the corner handle to resize, tap to remove. The manual marker consumes its own
+                // gesture so a drag ON it adjusts the ellipse rather than triaging the card.
+                let imageSize = CGSize(width: item.original.width, height: item.original.height)
+                ForEach(item.faces) { face in
+                    if face.source == .manual {
+                        ManualFaceMarker(
+                            face: face,
+                            imageSize: imageSize,
+                            display: display,
+                            onMove: { rect in queue.updateManualFace(id: face.id, rect: rect) },
+                            onRemove: { queue.removeFace(id: face.id) }
+                        )
+                    } else {
+                        let r = faceOverlayRect(faceRect: face.rect, imageSize: imageSize, in: display)
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(face.isHidden ? Color.white.opacity(0.7) : Color.green, lineWidth: 2)
+                            .frame(width: r.width, height: r.height)
+                            .position(x: r.midX, y: r.midY)
+                    }
                 }
             }
             .contentShape(Rectangle())
@@ -522,13 +534,97 @@ struct ReviewView: View {
     }
 
     private func handleTap(_ location: CGPoint, imageSize: CGSize, display: CGSize) {
+        // A tap that lands on an existing marker toggles it (unchanged). A tap on empty photo area
+        // reverse-detects a missed face there and adds it to the blur set (step F). Manual faces own
+        // an interactive overlay (drag/resize/tap-to-remove), so this empty-area path is only reached
+        // for taps that miss every marker.
         if let idx = faceIndex(atDisplayPoint: location, imageSize: imageSize, displaySize: display,
                                faces: queue.current?.faces ?? []) {
             queue.toggleFace(idx)
+            return
         }
+        // Only treat taps inside the drawn photo as add-a-face; ignore letterbox margins.
+        let p = imagePoint(fromDisplayPoint: location, imageSize: imageSize, displaySize: display)
+        guard p.x >= 0, p.y >= 0, p.x <= imageSize.width, p.y <= imageSize.height else { return }
+        queue.addManualFace(atImagePoint: p)
     }
 }
 
 private extension CGRect {
     var center: CGPoint { CGPoint(x: midX, y: midY) }
+}
+
+/// Interactive overlay for a MANUAL face (step F): a dashed ellipse the user can drag to reposition,
+/// resize via a corner handle, and tap to remove. Detected faces never use this — their outline is
+/// precise, so only `.manual` faces get move/resize handles. Each gesture is a `.gesture` (not
+/// `.highPriorityGesture` of the whole card), so a drag ON the marker adjusts the ellipse while a
+/// drag on the photo still triages the card.
+///
+/// Geometry: the marker renders in DISPLAY space (from `faceOverlayRect`). Drag/resize accumulate in
+/// display space; on every change the resulting display rect is converted back to IMAGE coords via
+/// `imageRect` and pushed up through `onMove` so the obscured render and the saved blur stay in sync.
+private struct ManualFaceMarker: View {
+    let face: ReviewFace
+    let imageSize: CGSize
+    let display: CGSize
+    let onMove: (CGRect) -> Void
+    let onRemove: () -> Void
+
+    /// Live drag translations applied on TOP of the face's current rect (display space), so the
+    /// marker tracks the finger smoothly without re-reading the model mid-gesture.
+    @State private var moveBy: CGSize = .zero
+    @State private var resizeBy: CGSize = .zero
+
+    private static let handleSize: CGFloat = 28   // tap target for the resize corner; device-tunable
+    private static let minSide: CGFloat = 24      // floor so the ellipse can't be dragged to nothing
+
+    /// The marker's current display rect = the model rect mapped to display, plus live drag deltas.
+    private var displayRect: CGRect {
+        let base = faceOverlayRect(faceRect: face.rect, imageSize: imageSize, in: display)
+        let w = max(Self.minSide, base.width + resizeBy.width)
+        let h = max(Self.minSide, base.height + resizeBy.height)
+        return CGRect(x: base.minX + moveBy.width, y: base.minY + moveBy.height, width: w, height: h)
+    }
+
+    var body: some View {
+        let r = displayRect
+        ZStack(alignment: .bottomTrailing) {
+            // The ellipse body: a dashed outline matching the feathered-ellipse blur underneath.
+            Ellipse()
+                .stroke(Color.white.opacity(0.85), style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+                .background(Ellipse().fill(Color.white.opacity(0.001)))   // hittable interior
+                .frame(width: r.width, height: r.height)
+                .contentShape(Ellipse())
+                .gesture(
+                    DragGesture()
+                        .onChanged { moveBy = $0.translation }
+                        .onEnded { _ in commit() }
+                )
+                .onTapGesture { onRemove() }
+
+            // Resize handle at the bottom-trailing corner.
+            Circle()
+                .fill(Color.white.opacity(0.9))
+                .overlay(Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: 11, weight: .bold)).foregroundStyle(.black))
+                .frame(width: Self.handleSize, height: Self.handleSize)
+                .contentShape(Circle())
+                .gesture(
+                    DragGesture()
+                        .onChanged { resizeBy = CGSize(width: $0.translation.width, height: $0.translation.height) }
+                        .onEnded { _ in commit() }
+                )
+                .offset(x: Self.handleSize / 2, y: Self.handleSize / 2)
+        }
+        .frame(width: r.width, height: r.height)
+        .position(x: r.midX, y: r.midY)
+    }
+
+    /// Convert the live display rect back to image coords, push it up, and zero the live deltas.
+    private func commit() {
+        let imgRect = imageRect(fromDisplayRect: displayRect, imageSize: imageSize, displaySize: display)
+        onMove(imgRect)
+        moveBy = .zero
+        resizeBy = .zero
+    }
 }

@@ -2,6 +2,7 @@
 import XCTest
 import CoreGraphics
 @testable import MyClick
+import RecognitionKit
 
 private final class FakeSaver: PhotoSaving {
     var saved: [CGImage] = []
@@ -9,6 +10,12 @@ private final class FakeSaver: PhotoSaving {
 }
 private struct PassThroughObscurer: ImageObscuring {
     func obscure(_ image: CGImage, blurring boxes: [CGRect]) -> CGImage? { image }
+}
+private struct NoFaceDetector: FaceDetecting {
+    func detectFaces(in image: CGImage) throws -> [FaceBox] { [] }
+}
+private struct NoBodyDetector: HumanBodyDetecting {
+    func detectBodies(in image: CGImage) -> [CGRect] { [] }
 }
 
 @MainActor
@@ -69,6 +76,44 @@ final class ReviewQueueTests: XCTestCase {
         XCTAssertEqual(q.current?.hiddenCount, 1)
         q.toggleFace(0)
         XCTAssertEqual(q.current?.hiddenCount, 0)
+    }
+
+    // MARK: - manual face capture (step F)
+
+    func test_addManualFace_appendsHiddenManualFaceToCurrent() {
+        // Tier 3 fake (no detectors find anything) -> a default ellipse is added.
+        let mc = ManualFaceCapture(faceDetector: NoFaceDetector(), bodyDetector: NoBodyDetector())
+        let q = ReviewQueue(obscurer: PassThroughObscurer(), saver: FakeSaver(), manualCapture: mc)
+        q.enqueue(item())
+        let before = q.current!.faces.count
+        q.addManualFace(atImagePoint: CGPoint(x: 2, y: 2))
+        XCTAssertEqual(q.current?.faces.count, before + 1)
+        let added = q.current!.faces.last!
+        XCTAssertEqual(added.source, .manual)
+        XCTAssertTrue(added.isHidden)
+        XCTAssertFalse(added.isMatch)
+        XCTAssertEqual(added.shape, .ellipse)
+        XCTAssertEqual(q.current?.hiddenCount, before + 1)   // it is in the blur set
+    }
+
+    func test_updateManualFace_movesRectById() {
+        let mc = ManualFaceCapture(faceDetector: NoFaceDetector(), bodyDetector: NoBodyDetector())
+        let q = ReviewQueue(obscurer: PassThroughObscurer(), saver: FakeSaver(), manualCapture: mc)
+        q.enqueue(item())
+        q.addManualFace(atImagePoint: CGPoint(x: 2, y: 2))
+        let id = q.current!.faces.last!.id
+        let newRect = CGRect(x: 1, y: 1, width: 3, height: 3)
+        q.updateManualFace(id: id, rect: newRect)
+        XCTAssertEqual(q.current?.faces.last?.rect, newRect)
+    }
+
+    func test_updateManualFace_ignoresDetectedFaces() {
+        // The seeded face is .detected; updateManualFace must not move it (only manual faces adjust).
+        let q = ReviewQueue(obscurer: PassThroughObscurer(), saver: FakeSaver())
+        q.enqueue(item())
+        let detected = q.current!.faces.first!
+        q.updateManualFace(id: detected.id, rect: CGRect(x: 99, y: 99, width: 1, height: 1))
+        XCTAssertEqual(q.current?.faces.first?.rect, detected.rect)   // unchanged
     }
 
     func test_undoAfterSave_isNoop() async {
