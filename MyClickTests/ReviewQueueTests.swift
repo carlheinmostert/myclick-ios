@@ -8,8 +8,15 @@ private final class FakeSaver: PhotoSaving {
     var saved: [CGImage] = []
     func save(_ image: CGImage) async throws { saved.append(image) }
 }
+private struct ThrowingSaver: PhotoSaving {
+    struct Boom: Error {}
+    func save(_ image: CGImage) async throws { throw Boom() }
+}
 private struct PassThroughObscurer: ImageObscuring {
     func obscure(_ image: CGImage, blurring boxes: [CGRect]) -> CGImage? { image }
+}
+private struct FailingObscurer: ImageObscuring {
+    func obscure(_ image: CGImage, blurring boxes: [CGRect]) -> CGImage? { nil }   // render failure
 }
 private struct NoFaceDetector: FaceDetecting {
     func detectFaces(in image: CGImage) throws -> [FaceBox] { [] }
@@ -43,10 +50,34 @@ final class ReviewQueueTests: XCTestCase {
         let saver = FakeSaver()
         let q = ReviewQueue(obscurer: PassThroughObscurer(), saver: saver)
         q.enqueue(item())
-        await q.save()
+        let ok = await q.save()
+        XCTAssertTrue(ok, "a successful write reports true")
         XCTAssertEqual(saver.saved.count, 1)
         XCTAssertEqual(q.count, 0)
         XCTAssertEqual(q.currentIndex, 0)
+        XCTAssertNil(q.lastError)
+    }
+
+    func test_save_onWriteThrow_returnsFalse_keepsItem_setsError() async {
+        // A Photos write failure must report false, leave the item in the tray (so the view does not
+        // advance the counter or animate it away), and set lastError for the screen to surface (FIX 6).
+        let q = ReviewQueue(obscurer: PassThroughObscurer(), saver: ThrowingSaver())
+        q.enqueue(item())
+        let ok = await q.save()
+        XCTAssertFalse(ok, "a failed write reports false")
+        XCTAssertEqual(q.count, 1, "the item stays in the tray on failure")
+        XCTAssertNotNil(q.lastError, "the failure is surfaced via lastError")
+    }
+
+    func test_save_onRenderFailure_returnsFalse_keepsItem_setsError() async {
+        // If the obscured render fails, nothing can be written: report false, keep the item, set the
+        // error (FIX 6). A nil-returning obscurer simulates a render failure.
+        let q = ReviewQueue(obscurer: FailingObscurer(), saver: FakeSaver())
+        q.enqueue(item())
+        let ok = await q.save()
+        XCTAssertFalse(ok, "a render failure reports false")
+        XCTAssertEqual(q.count, 1, "the item stays in the tray on a render failure")
+        XCTAssertNotNil(q.lastError)
     }
 
     func test_discard_removesWithoutSaving_andUndoRestores() async {

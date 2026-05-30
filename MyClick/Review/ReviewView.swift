@@ -46,7 +46,17 @@ struct ReviewView: View {
     @State private var pan: CGSize = .zero
     @State private var magnifyInProgress: CGFloat = 1   // live magnify factor during a pinch (1 at rest)
     @State private var panInProgress: CGSize = .zero    // live pan delta during a zoomed drag (.zero at rest)
+    // True once a pinch has been seen during the CURRENT card drag gesture (FIX 3). A pinch (or any
+    // live zoom > 1) must never let the simultaneous one-finger drift fire a triage at the fit->zoom
+    // transition. Reset at the start of a fresh drag (first onChanged after a release).
+    @State private var pinchedThisGesture = false
+    @State private var dragInFlight = false             // tracks "between first onChanged and onEnded" for pinch-reset timing
     @State private var commitTick = 0
+    // Monotonic generation stamped at the START of every commit(_:) and in the undo branch (FIX 5).
+    // Each deferred queue mutation (save/skip/discard completions, asyncAfter) captures the value at
+    // staging time and bails if a newer action has since fired, so a stale completion can never
+    // double-mutate the queue (e.g. Undo mid-skip would otherwise re-skip the restored card).
+    @State private var commitGeneration = 0
     @State private var committedFeedback: SensoryFeedback = .success
     @State private var shatterImage: CGImage?     // non-nil while the discard animation plays
     @State private var pixLevels: [CGImage] = []   // pre-rendered fine->coarse pixelated copies of the current card (CHANGE 2)
@@ -60,6 +70,7 @@ struct ReviewView: View {
     @State private var trashBump = false           // trash target bumps as the discard pour lands
     @State private var skipBump = false            // Skip control bumps as the card tucks to the back (CHANGE 4)
     @State private var undoBump = false            // Undo control bumps as the restored card slides in (CHANGE 5)
+    @State private var showSaveError = false        // drives the save-failure alert (FIX 6)
     @State private var cardSize: CGSize = UIScreen.main.bounds.size  // captured from the card's GeometryReader
     @State private var reviewedCount = 0          // controls fade once the user is fluent
     @State private var rootSize: CGSize = UIScreen.main.bounds.size  // ZStack size, for screen-centre math
@@ -208,6 +219,14 @@ struct ReviewView: View {
         }
         // Commit pulse: a distinct feedback flavour per accepted action.
         .sensoryFeedback(trigger: commitTick) { _, _ in committedFeedback }
+        // Surface save failures with no silent fallback (FIX 6). Mirrors the viewfinder's lastError
+        // alert: the failed item is still in the tray (sharp), so the user can simply retry.
+        .onChange(of: queue.lastError) { _, newValue in showSaveError = (newValue != nil) }
+        .alert("Couldn't save", isPresented: $showSaveError) {
+            Button("OK") { queue.lastError = nil }
+        } message: {
+            Text(queue.lastError ?? "")
+        }
     }
 
     // MARK: header (counter + exit + trust chip)
@@ -363,7 +382,18 @@ struct ReviewView: View {
             // photo's framing and re-suspend triage) (build 31).
             .onChange(of: item.id) { _, _ in
                 renderPixPreview(for: item)
-                zoom = 1; pan = .zero; magnifyInProgress = 1; panInProgress = .zero
+                // Reset the FULL transform set, with animation disabled, so a card reached by ANY
+                // path starts clean (FIX 1). The scrubber (UpcomingStrip.onScrub -> queue.jumpTo)
+                // changes the current card WITHOUT going through commit's completion resets, so a
+                // mid-animation drag / fold / exit could otherwise bleed onto the scrubbed-to card
+                // (folded / tilted / pre-pixelated). Resetting zoom/pan here too keeps a leftover
+                // zoom from hiding the next photo's framing and re-suspending triage (build 31).
+                var t = Transaction(); t.disablesAnimations = true
+                withTransaction(t) {
+                    zoom = 1; pan = .zero; magnifyInProgress = 1; panInProgress = .zero
+                    drag = .zero; saveFold = 0
+                    exitOffset = .zero; exitScale = 1; exitOpacity = 1; entryOffset = .zero
+                }
             }
         }
     }
@@ -479,7 +509,12 @@ struct ReviewView: View {
     /// offset.
     private func magnifyGesture() -> some Gesture {
         MagnificationGesture()
-            .onChanged { value in magnifyInProgress = value }
+            .onChanged { value in
+                magnifyInProgress = value
+                // Mark this drag gesture as pinch-contaminated so its simultaneous one-finger drift
+                // can't fire a triage at the fit->zoom transition (FIX 3).
+                pinchedThisGesture = true
+            }
             .onEnded { _ in
                 zoom = min(maxZoom, max(minZoom, zoom * magnifyInProgress))
                 magnifyInProgress = 1
@@ -498,6 +533,12 @@ struct ReviewView: View {
     private func cardDragGesture(imageSize: CGSize, display: CGSize) -> some Gesture {
         DragGesture()
             .onChanged { value in
+                // Start of a fresh drag (first onChanged after a release): clear the pinch flag so a
+                // genuine fit-scale swipe still triages (FIX 3).
+                if !dragInFlight {
+                    dragInFlight = true
+                    pinchedThisGesture = false
+                }
                 if liveZoom > 1 {
                     // Zoomed: pan, do not triage. Keep drag/saveFold at rest so no triage cue arms.
                     panInProgress = value.translation
@@ -508,10 +549,23 @@ struct ReviewView: View {
                 }
             }
             .onEnded { value in
-                if liveZoom > 1 {
-                    pan = CGSize(width: pan.width + value.translation.width,
-                                 height: pan.height + value.translation.height)
+                dragInFlight = false
+                // A pinch must never fire a triage (FIX 3): treat the gesture as pan / no-triage if we
+                // are zoomed in OR a pinch contaminated this gesture (a one-finger drift at the
+                // fit->zoom transition could otherwise hit onEnded with liveZoom still ~1 and commit an
+                // accidental discard/save). A genuine fit-scale swipe (no pinch) still triages.
+                if liveZoom > 1 || pinchedThisGesture {
+                    // Only fold the drag into committed pan while actually zoomed; at fit, livePan
+                    // masks pan to .zero anyway, so leave pan untouched and just clear the live delta.
+                    if liveZoom > 1 {
+                        pan = CGSize(width: pan.width + value.translation.width,
+                                     height: pan.height + value.translation.height)
+                    }
                     panInProgress = .zero
+                    pinchedThisGesture = false
+                    // Spring any partial drag/fold back to rest so the contaminated gesture leaves no
+                    // residual triage cue.
+                    withAnimation(.spring()) { drag = .zero; saveFold = 0 }
                 } else {
                     let action = swipeAction(translation: value.translation, threshold: threshold)
                     commit(action)
@@ -542,6 +596,25 @@ struct ReviewView: View {
     }
 
     private func commit(_ action: SwipeAction) {
+        // Stamp a new generation at the START of every commit (FIX 5). Deferred queue mutations
+        // capture this and bail if a newer action has since fired, so a stale completion can't
+        // double-mutate the queue.
+        commitGeneration += 1
+        let generation = commitGeneration
+
+        // Exits must start from fit (FIX 4): the directional control buttons are tappable while
+        // zoomed/panned, so an exit could otherwise play from a zoomed origin (wrong travel vector /
+        // snap-back). Snap to fit-centre WITHOUT animation before staging any exit.
+        switch action {
+        case .save, .discard, .skip:
+            if zoom > minZoom {
+                var t = Transaction(); t.disablesAnimations = true
+                withTransaction(t) { zoom = 1; pan = .zero; magnifyInProgress = 1; panInProgress = .zero }
+            }
+        case .undo, .none:
+            break
+        }
+
         switch action {
         case .save:
             fireCommit(.impact(flexibility: .rigid))   // crisp single tap
@@ -555,12 +628,23 @@ struct ReviewView: View {
             withTransaction(snap) { exitOffset = drag; drag = .zero }   // preserve position; drag->0 so rotation source is 0
             let target = folderTravel()
             withAnimation(.easeIn(duration: 0.22)) { saveFold = 1; exitOffset = target } completion: {
-                Task { await queue.save() }
-                reviewedCount += 1
-                var reset = Transaction(); reset.disablesAnimations = true
-                withTransaction(reset) { saveFold = 0; exitOffset = .zero; entryOffset = .zero; drag = .zero }
-                folderBump = true
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { folderBump = false }
+                guard generation == commitGeneration else { return }   // a newer action superseded this (FIX 5)
+                Task { @MainActor in
+                    // Surface save failures, no silent fallback (FIX 6): only advance the counter +
+                    // file into the folder on a real success. On failure the (still-current) item
+                    // must re-render sharp, so reset the card transforms and DON'T increment.
+                    let ok = await queue.save()
+                    guard generation == commitGeneration else { return }
+                    var reset = Transaction(); reset.disablesAnimations = true
+                    withTransaction(reset) { saveFold = 0; exitOffset = .zero; entryOffset = .zero; drag = .zero }
+                    if ok {
+                        reviewedCount += 1
+                        folderBump = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { folderBump = false }
+                    }
+                    // On failure the .alert (bound to queue.lastError) presents; the card is back at
+                    // rest and sharp, ready to retry.
+                }
             }
         case .discard:
             fireCommit(.warning)
@@ -573,7 +657,11 @@ struct ReviewView: View {
                 discardInitialOffset = drag
                 shatterImage = img
             } else {
-                queue.discard(); reviewedCount += 1   // fail-safe if rendering failed
+                // Fail-safe if rendering failed. Reset drag/discardInitialOffset (FIX 2) so the next
+                // card doesn't inherit a downward offset (pre-pixelated).
+                queue.discard(); reviewedCount += 1
+                var reset = Transaction(); reset.disablesAnimations = true
+                withTransaction(reset) { drag = .zero; discardInitialOffset = .zero }
             }
             // Spring any partial leftward fold back to 0 (a drag that resolved to discard) (CHANGE 1).
             withAnimation(.spring()) { saveFold = 0 }
@@ -590,6 +678,7 @@ struct ReviewView: View {
                 exitScale = 0.06           // shrink into the icon
                 exitOpacity = 0
             } completion: {
+                guard generation == commitGeneration else { return }   // undo/another action raced in (FIX 5)
                 queue.skip()
                 reviewedCount += 1
                 var reset = Transaction(); reset.disablesAnimations = true
@@ -602,11 +691,17 @@ struct ReviewView: View {
             // Rewind (CHANGE 5): the previously-acted card slides back IN from the right edge and
             // settles as the current card; the Undo control bumps. queue.undo() is async on a
             // @MainActor type, so keep all state mutations on the main actor. Start the restored card
-            // off-screen right (no animation), then spring it in to .zero.
+            // off-screen right (no animation), then spring it in to .zero. Reset the exit triplet
+            // too so a half-played exit (skip shrink/fade) doesn't bleed onto the restored card
+            // (FIX 5).
             Task { @MainActor in
                 await queue.undo()                       // restores the previous item as current
                 var snap = Transaction(); snap.disablesAnimations = true
-                withTransaction(snap) { entryOffset = CGSize(width: rootSize.width, height: 0); drag = .zero }  // start off-screen right
+                withTransaction(snap) {
+                    entryOffset = CGSize(width: rootSize.width, height: 0)   // start off-screen right
+                    drag = .zero
+                    exitOffset = .zero; exitScale = 1; exitOpacity = 1
+                }
                 withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { entryOffset = .zero; saveFold = 0 } // slide in; clear any partial fold
                 undoBump = true
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { undoBump = false }

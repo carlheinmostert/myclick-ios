@@ -13,6 +13,9 @@ final class ReviewQueue: ObservableObject {
     /// ops (save/discard/skip/toggleFace) act on `items[currentIndex]`. Kept clamped to a valid index
     /// after every removal so it always points at a sensible next item.
     @Published private(set) var currentIndex: Int = 0
+    /// Set when a save fails (render failure or a Photos write throw) so the screen can surface it.
+    /// Cleared by the view after presenting; mirrors the viewfinder's `lastError` alert pattern.
+    @Published var lastError: String?
 
     private let obscurer: ImageObscuring
     private let saver: PhotoSaving
@@ -78,17 +81,27 @@ final class ReviewQueue: ObservableObject {
         if let idx = items.firstIndex(where: { $0.id == item.id }) { currentIndex = idx }
     }
 
-    /// Render the obscured image and write it to Photos, then drop the current item. Fail-closed:
-    /// if rendering fails, nothing is saved and the item stays in the tray. Saves are not undoable.
-    func save() async {
-        guard let item = current, let out = obscured(item) else { return }
+    /// Render the obscured image and write it to Photos, then drop the current item. Returns `true`
+    /// only after a successful write + removal; `false` on a render failure or a write throw (the
+    /// item stays in the tray and `lastError` is set so the screen can surface it). Fail-closed and
+    /// fail-loud: the view must not advance the counter / animate the card away unless this is `true`.
+    /// Saves are not undoable. The item is removed BY ID after the await (not by index), so a scrub
+    /// during the await can never drop the wrong card (FIX 7).
+    @discardableResult
+    func save() async -> Bool {
+        guard let item = current, let out = obscured(item) else {
+            lastError = "Couldn't prepare this photo to save. Nothing was written."
+            return false
+        }
         do {
             try await saver.save(out)
-            items.remove(at: currentIndex)
+            if let i = items.firstIndex(where: { $0.id == item.id }) { items.remove(at: i) }
             clampIndex()
             lastDispatched = nil
+            return true
         } catch {
-            // leave the item in the tray; the screen surfaces the error
+            lastError = "Couldn't save this photo. It's still here to try again."
+            return false
         }
     }
 

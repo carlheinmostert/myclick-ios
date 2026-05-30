@@ -121,7 +121,9 @@ struct ManualFaceCapture {
     private func headRegion(containing imagePoint: CGPoint, in image: CGImage, imageSize: CGSize) -> CGRect? {
         let bodies = bodyDetector.detectBodies(in: image)
         let heads = bodies.map { HeadFallback.headRegion(forBody: $0) }
-        // Prefer a head that contains the tap; else the nearest head whose box is near the tap.
+        // A head region that contains the tap. No "nearest head" fallback: if no head box contains
+        // the tap we fail closed to the next tier (the ellipse), which is the correct conservative
+        // behaviour for a missed face.
         if let hit = heads.first(where: { $0.contains(imagePoint) }) { return hit }
         return nil
     }
