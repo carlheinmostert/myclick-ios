@@ -72,6 +72,45 @@ struct ShutterTrim: Shape {
     }
 }
 
+/// Live coral markers over the recognised faces in the viewfinder (the "trust display"). For each
+/// recognised face it maps the face rect (image-pixel coords) to the on-screen scaledToFit rect via
+/// `faceOverlayRect` (the SAME mapping the review screen uses), then draws a thin coral rounded-rect
+/// outline hugging the face and the person's name in coral just below it, with a subtle dark backing
+/// for legibility. Restrained on purpose (thin line, small label) so several recognised faces don't
+/// clutter. `.allowsHitTesting(false)` so it never intercepts the shutter tap. This is overlay UI over
+/// already-computed per-frame data — it adds NO detection or embedding to the frame loop, and is never
+/// baked into the saved photo.
+private struct RecognisedFaceOverlay: View {
+    let faces: [RecognisedFace]
+    let imageSize: CGSize
+
+    var body: some View {
+        GeometryReader { proxy in
+            let display = proxy.size
+            ForEach(Array(faces.enumerated()), id: \.offset) { _, face in
+                let r = faceOverlayRect(faceRect: face.rect, imageSize: imageSize, in: display)
+                // Thin coral outline hugging the face (a soft rounded rect, not a per-frame contour).
+                RoundedRectangle(cornerRadius: min(r.width, r.height) * 0.18, style: .continuous)
+                    .stroke(Color.brandAccent, lineWidth: 2)
+                    .frame(width: r.width, height: r.height)
+                    .position(x: r.midX, y: r.midY)
+                // Name in coral, small, just below the box, with a subtle dark backing for legibility.
+                if !face.name.isEmpty {
+                    Text(face.name)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.brandAccent)
+                        .lineLimit(1)
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(.black.opacity(0.45), in: Capsule())
+                        .fixedSize()
+                        .position(x: r.midX, y: r.maxY + 12)
+                }
+            }
+        }
+        .allowsHitTesting(false)
+    }
+}
+
 struct ViewfinderView: View {
     @ObservedObject var model: ViewfinderModel
     @ObservedObject var queue: ReviewQueue
@@ -86,6 +125,15 @@ struct ViewfinderView: View {
                 Image(decorative: img, scale: 1, orientation: .up)
                     .resizable()
                     .scaledToFit()
+                    // Live "trust display": a restrained coral outline + name on each recognised face,
+                    // so the user sees recognition working BEFORE the shutter. SwiftUI overlay only —
+                    // these markers are NEVER written into the saved photo (the shutter saves the
+                    // obscured CGImage with no overlays). Non-hit-testing so it never blocks the shutter.
+                    .overlay {
+                        RecognisedFaceOverlay(
+                            faces: model.recognisedFaces,
+                            imageSize: CGSize(width: img.width, height: img.height))
+                    }
             } else {
                 // Fail-closed: show nothing recognisable until a processed (safe) frame exists.
                 ProgressView().tint(.white)
