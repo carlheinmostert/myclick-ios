@@ -651,6 +651,14 @@ struct ReviewView: View {
                 if zoom <= minZoom + 0.001 {
                     zoom = minZoom
                     withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) { pan = .zero }
+                } else {
+                    // Re-clamp the committed pan to the NEW zoom's half-range (FIX 2): pinching OUT
+                    // shrinks the pannable overhang, so a pan that was valid at the deeper zoom could
+                    // now sit past the photo's edge. Tether it back with a gentle spring.
+                    let clamped = clampPan(pan, zoom: zoom, contentSize: cardSize, viewportSize: cardSize)
+                    if clamped != pan {
+                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) { pan = clamped }
+                    }
                 }
             }
     }
@@ -671,7 +679,15 @@ struct ReviewView: View {
                 }
                 if liveZoom > 1 {
                     // Zoomed: pan, do not triage. Keep drag/saveFold at rest so no triage cue arms.
-                    panInProgress = value.translation
+                    // CLAMP the live pan so the photo stays tethered (FIX 2): compute the would-be
+                    // combined offset, clamp it to the photo's pannable half-range, then back out the
+                    // live delta. The card fills its GeometryReader, so contentSize == viewportSize ==
+                    // display; the clamp pins each axis whose scaled content is no larger than the view.
+                    let wanted = CGSize(width: pan.width + value.translation.width,
+                                        height: pan.height + value.translation.height)
+                    let clamped = clampPan(wanted, zoom: liveZoom, contentSize: display, viewportSize: display)
+                    panInProgress = CGSize(width: clamped.width - pan.width,
+                                           height: clamped.height - pan.height)
                 } else {
                     drag = value.translation
                     // Drive the save fold LIVE off a leftward drag (CHANGE 1). Rightward/zero -> 0.
@@ -688,8 +704,11 @@ struct ReviewView: View {
                     // Only fold the drag into committed pan while actually zoomed; at fit, livePan
                     // masks pan to .zero anyway, so leave pan untouched and just clear the live delta.
                     if liveZoom > 1 {
-                        pan = CGSize(width: pan.width + value.translation.width,
-                                     height: pan.height + value.translation.height)
+                        // Commit the panned offset, CLAMPED so the zoomed photo stays tethered to its
+                        // own edges (FIX 2) — same half-range clamp as the live onChanged above.
+                        let committed = CGSize(width: pan.width + value.translation.width,
+                                               height: pan.height + value.translation.height)
+                        pan = clampPan(committed, zoom: liveZoom, contentSize: display, viewportSize: display)
                     }
                     panInProgress = .zero
                     pinchedThisGesture = false
@@ -719,9 +738,12 @@ struct ReviewView: View {
         // centre + z*(fit - centre) + pan. To put it at `centre`, pan = -z*(fit - centre).
         let target = CGSize(width: -doubleTapZoom * (fit.x - centre.x),
                             height: -doubleTapZoom * (fit.y - centre.y))
+        // Tether the centring pan to the photo's bounds (FIX 2) so a double-tap near an edge can't
+        // strand the photo off its own edge into black.
+        let clamped = clampPan(target, zoom: doubleTapZoom, contentSize: display, viewportSize: display)
         withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
             zoom = doubleTapZoom
-            pan = target
+            pan = clamped
         }
     }
 

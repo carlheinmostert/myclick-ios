@@ -69,6 +69,20 @@ func fitPoint(fromCardPoint p: CGPoint, zoom: CGFloat, pan: CGSize, displaySize:
                    y: cy + (p.y - pan.height - cy) / zoom)
 }
 
+/// Clamp a zoom-pan offset so the scaled content can only ever move to reveal parts of ITSELF —
+/// never past its own edges into the surrounding black (build 38). At scale `zoom` the content
+/// measures `zoom * contentSize`; the pannable half-range per axis is the overhang beyond the
+/// viewport, halved: `max(0, (zoom*contentSize - viewportSize) / 2)`. `pan.x` / `pan.y` are clamped
+/// to `[-halfRange, +halfRange]`. When the scaled content is SMALLER than the viewport on an axis
+/// (e.g. a letterboxed photo, or zoom == 1), that axis's half-range is 0, so the pan is pinned to 0
+/// (centred) on it. Pure + unit-tested so the tether holds at any zoom without a running view.
+func clampPan(_ pan: CGSize, zoom: CGFloat, contentSize: CGSize, viewportSize: CGSize) -> CGSize {
+    let halfX = max(0, (zoom * contentSize.width - viewportSize.width) / 2)
+    let halfY = max(0, (zoom * contentSize.height - viewportSize.height) / 2)
+    return CGSize(width: min(halfX, max(-halfX, pan.width)),
+                  height: min(halfY, max(-halfY, pan.height)))
+}
+
 /// Index of the face whose drawn rect contains the tapped display point, or nil. Topmost (last) wins
 /// on overlap by iterating in reverse.
 func faceIndex(atDisplayPoint p: CGPoint, imageSize: CGSize, displaySize: CGSize, faces: [ReviewFace]) -> Int? {

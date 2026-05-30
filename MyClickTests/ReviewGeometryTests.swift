@@ -193,4 +193,45 @@ final class ReviewGeometryTests: XCTestCase {
         XCTAssertEqual(img.x, 50, accuracy: 0.001)
         XCTAssertEqual(img.y, 100, accuracy: 0.001)
     }
+
+    // MARK: - clampPan(_:zoom:contentSize:viewportSize:) — tether the zoomed photo (FIX 2, build 38)
+
+    func test_clampPan_atFit_clampsToZero() {
+        // zoom == 1: scaled content == viewport on each axis, half-range 0 -> any pan pins to .zero.
+        let size = CGSize(width: 300, height: 400)
+        let clamped = clampPan(CGSize(width: 50, height: -70), zoom: 1,
+                               contentSize: size, viewportSize: size)
+        XCTAssertEqual(clamped.width, 0, accuracy: 0.0001)
+        XCTAssertEqual(clamped.height, 0, accuracy: 0.0001)
+    }
+
+    func test_clampPan_beyondHalfRange_clampsToIt() {
+        // zoom 2 on a 300x400 card: content 600x800, half-range (600-300)/2 = 150 and (800-400)/2 = 200.
+        let size = CGSize(width: 300, height: 400)
+        let clamped = clampPan(CGSize(width: 9999, height: -9999), zoom: 2,
+                               contentSize: size, viewportSize: size)
+        XCTAssertEqual(clamped.width, 150, accuracy: 0.0001)    // clamped to +halfX
+        XCTAssertEqual(clamped.height, -200, accuracy: 0.0001)  // clamped to -halfY
+    }
+
+    func test_clampPan_withinRange_passesThrough() {
+        // A pan inside the half-range on both axes is returned unchanged.
+        let size = CGSize(width: 300, height: 400)
+        let pan = CGSize(width: 80, height: -120)   // |80| < 150, |120| < 200
+        let clamped = clampPan(pan, zoom: 2, contentSize: size, viewportSize: size)
+        XCTAssertEqual(clamped.width, 80, accuracy: 0.0001)
+        XCTAssertEqual(clamped.height, -120, accuracy: 0.0001)
+    }
+
+    func test_clampPan_contentSmallerThanViewport_pinsAxis() {
+        // A letterboxed photo whose scaled content is narrower than the viewport on x -> x pins to 0,
+        // while y (taller than the viewport) still allows panning within its half-range.
+        let content = CGSize(width: 100, height: 400)
+        let viewport = CGSize(width: 300, height: 300)
+        // x: 1.5*100 = 150 < 300 -> halfX 0; y: 1.5*400 = 600 > 300 -> halfY (600-300)/2 = 150.
+        let clamped = clampPan(CGSize(width: 40, height: 9999), zoom: 1.5,
+                               contentSize: content, viewportSize: viewport)
+        XCTAssertEqual(clamped.width, 0, accuracy: 0.0001)
+        XCTAssertEqual(clamped.height, 150, accuracy: 0.0001)
+    }
 }
