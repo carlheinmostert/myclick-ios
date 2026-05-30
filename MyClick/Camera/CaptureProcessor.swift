@@ -153,7 +153,11 @@ struct CaptureProcessor {
         let bodyRects = bodyDetector.detectBodies(in: image)
         let faceRects = reviewFaces.map(\.rect)
         for head in HeadFallback.headFallbackBoxes(bodyRects: bodyRects, faceRects: faceRects) {
-            reviewFaces.append(ReviewFace(rect: head, isMatch: false, isHidden: true))
+            // Clamp to the image like every other candidate pass, so an out-of-bounds body (e.g. a
+            // future detector) can never push a head box past the image edge (FIX 8).
+            let clamped = head.integral.intersection(CGRect(origin: .zero, size: originalSize))
+            guard !clamped.isEmpty else { continue }
+            reviewFaces.append(ReviewFace(rect: clamped, isMatch: false, isHidden: true))
         }
 
         return ReviewItem(id: UUID(), original: image, faces: reviewFaces)

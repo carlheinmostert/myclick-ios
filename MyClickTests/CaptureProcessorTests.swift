@@ -76,7 +76,28 @@ final class CaptureProcessorTests: XCTestCase {
         let head = item?.faces.first
         XCTAssertEqual(head?.isHidden, true, "head fallback is blur-only / fail-closed")
         XCTAssertEqual(head?.isMatch, false, "head fallback is never matched")
-        XCTAssertEqual(head?.rect, HeadFallback.headRegion(forBody: body))
+        // The processor clamps each head box to the image with `.integral.intersection` (FIX 8), so
+        // the surfaced rect is the integral form of the raw head region (here fully in-bounds).
+        let expected = HeadFallback.headRegion(forBody: body)
+            .integral.intersection(CGRect(x: 0, y: 0, width: 50, height: 50))
+        XCTAssertEqual(head?.rect, expected)
+    }
+
+    func test_headFallback_outOfBoundsBody_clampsHeadBoxInBounds() {
+        // A body that extends past the image right/bottom edges would derive a head box that pokes
+        // out of bounds. The processor must clamp it to the image (FIX 8), so the surfaced rect sits
+        // entirely within the 50x50 frame.
+        let body = CGRect(x: 40, y: 45, width: 30, height: 40)   // extends past 50x50 on both axes
+        let proc = CaptureProcessor(detector: TiledFaceDetector(), pipeline: NoFacePipeline(),
+                                    bodyDetector: FakeBodyDetector(bodies: [body]))
+        let item = proc.process(solid(), roster: [])
+        XCTAssertEqual(item?.faces.count, 1, "the out-of-bounds body still yields one head box")
+        let rect = item!.faces.first!.rect
+        XCTAssertGreaterThanOrEqual(rect.minX, 0)
+        XCTAssertGreaterThanOrEqual(rect.minY, 0)
+        XCTAssertLessThanOrEqual(rect.maxX, 50, "clamped within the image width")
+        XCTAssertLessThanOrEqual(rect.maxY, 50, "clamped within the image height")
+        XCTAssertFalse(rect.isEmpty, "a clamped-but-non-empty head box is still surfaced")
     }
 
     func test_headFallback_noBodies_noExtraFaces() {
