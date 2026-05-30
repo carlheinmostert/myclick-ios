@@ -370,18 +370,35 @@ struct ReviewView: View {
                             .resizable().scaledToFit()
                             .frame(width: display.width, height: display.height)
                     } else if let obscured {
-                        // Normal: the native UIScrollView-backed zoom/pan surface (build 42). Apple-
-                        // Photos pinch/pan/momentum/rubber-band, double-tap to toggle fit <-> 2.5x. It
-                        // publishes its live geometry into `scrollTransform` for the overlay below, and
-                        // resets to fit on a `resetToken` bump (reset button / new card). Single tap +
-                        // triage swipe live on the overlay layer above (so the scroll view's own
-                        // pinch/pan/double-tap stay clean).
+                        // Normal: the native UIScrollView-backed zoom/pan surface (build 42, gestures
+                        // re-architected build 43). Apple-Photos pinch/pan/momentum/rubber-band,
+                        // double-tap to toggle fit <-> 2.5x — all the scroll view's OWN recognisers,
+                        // always enabled, never blocked (the build-42 full-area SwiftUI triage overlay
+                        // that swallowed the pinch is GONE). The single tap and the single-finger triage
+                        // swipe are coexisting UIKit recognisers INSIDE the scroll view (see
+                        // ZoomableImageView), reported back through these closures: the tap routes through
+                        // handleTap; the triage drag drives the live preview and commits seeded with the
+                        // release offset so a swipe exit is continuous with the button exit.
                         ZoomableImageView(image: obscured,
                                           imageSize: imageSize,
                                           maxZoom: maxZoom,
                                           doubleTapZoom: doubleTapZoom,
                                           transform: $scrollTransform,
-                                          resetToken: resetToken)
+                                          resetToken: resetToken,
+                                          onTap: { cardPoint in
+                                              handleTap(cardPoint, imageSize: imageSize, display: display)
+                                          },
+                                          onTriageChanged: { translation in
+                                              drag = translation
+                                              saveFold = saveDragFold(dragWidth: translation.width, threshold: threshold)
+                                          },
+                                          onTriageEnded: { translation in
+                                              let action = swipeAction(translation: translation, threshold: threshold)
+                                              commit(action, seedOffset: translation)
+                                          },
+                                          onTriageCancelled: {
+                                              withAnimation(.spring()) { drag = .zero; saveFold = 0 }
+                                          })
                             .frame(width: display.width, height: display.height)
                     }
                     // Discard pre-pixelation (CHANGE 2). Plays at FIT only (triage drag is gated to
@@ -410,55 +427,56 @@ struct ReviewView: View {
                 }
                 .frame(width: display.width, height: display.height)
 
-                // (2) TRIAGE TAP + SWIPE OVERLAY (build 42). A transparent layer ABOVE the scroll view
-                // that owns the single tap (handleTap: toggle a detected face / reverse-detect a missed
-                // one / deselect) AND the save/discard/skip/undo swipe — but ONLY AT FIT (`!zoomed`).
-                // When zoomed it stops hit-testing entirely, so a touch falls through to the scroll
-                // view and PANS / pinches / double-taps natively (triage suspended). The marker/handle
-                // overlay sits ABOVE this, so a touch on a manual ellipse or a handle is consumed THERE
-                // first; an empty-space / detected-marker tap falls through to handleTap here.
+                // (2) MARKER / HANDLE OVERLAY (build 43). NO full-area layer here any more: the
+                // build-42 transparent `Color.clear` that owned the tap + triage swipe sat full-area
+                // ABOVE the scroll view and SWALLOWED THE PINCH (zoom died). The tap and the triage swipe
+                // are now coexisting UIKit recognisers INSIDE the scroll view (see ZoomableImageView), so
+                // nothing full-area sits above it and the native pinch/pan/double-tap are untouched.
+                //
+                // This overlay hit-tests ONLY on the marker/handle SHAPES (small targets), never a
+                // full-area background — so an empty-area touch falls THROUGH to the scroll view's pinch.
+                // Detected faces show a plain (non-interactive) outline — taps on them fall through to
+                // the scroll view's tap recogniser -> handleTap. MANUAL faces get an interactive dashed
+                // ellipse (its OWN first-tap select, fix #3) + the 3-handle row (own drag/tap). Both
+                // position via the PUBLISHED scroll transform (`cardRect`), so they track the photo at any
+                // zoom/pan; the stroke + handles are constant on-screen size (un-scaled overlay). Hidden
+                // while a triage exit plays (the transforms animate the image alone). It is also made
+                // non-hit-testing while ZOOMED so a manual ellipse can't intercept a pan (the handles are
+                // edit affordances and selection is a fit-mode action).
                 if !exiting {
-                    Color.clear
-                        .contentShape(Rectangle())
-                        .allowsHitTesting(!zoomed)
-                        .onTapGesture { location in
-                            handleTap(location, imageSize: imageSize, display: display)
-                        }
-                        .gesture(triageDragGesture())
-
-                    // (3) MARKER / HANDLE OVERLAY. Detected faces show a plain (non-interactive) outline
-                    // — taps on them fall through to handleTap below. MANUAL faces get an interactive
-                    // dashed ellipse (its own first-tap select) + the 3-handle row (own drag/tap). Both
-                    // position via the PUBLISHED scroll transform (`cardRect`), so they track the photo
-                    // at any zoom/pan; the stroke + handles are constant on-screen size (un-scaled
-                    // overlay). Hidden while a triage exit plays (the transforms animate the image alone).
-                    ForEach(item.faces) { face in
-                        if face.source == .manual {
-                            ManualFaceMarker(
-                                face: face,
-                                transform: scrollTransform,
-                                viewport: display,
-                                isSelected: selectedManualFaceId == face.id,
-                                onSelect: {
-                                    var t = Transaction(); t.disablesAnimations = true
-                                    withTransaction(t) { selectedManualFaceId = face.id }
-                                },
-                                onMove: { rect in queue.updateManualFace(id: face.id, rect: rect) },
-                                onRemove: {
-                                    queue.removeFace(id: face.id)
-                                    if selectedManualFaceId == face.id { selectedManualFaceId = nil }
-                                }
-                            )
-                        } else {
-                            let r = cardRect(fromImageRect: face.rect, transform: scrollTransform)
-                            RoundedRectangle(cornerRadius: 6)
-                                .stroke(face.isHidden ? Color.white.opacity(0.7) : Color.green,
-                                        lineWidth: 2)
-                                .frame(width: r.width, height: r.height)
-                                .position(x: r.midX, y: r.midY)
-                                .allowsHitTesting(false)
+                    ZStack {
+                        ForEach(item.faces) { face in
+                            if face.source == .manual {
+                                ManualFaceMarker(
+                                    face: face,
+                                    transform: scrollTransform,
+                                    viewport: display,
+                                    isSelected: selectedManualFaceId == face.id,
+                                    onSelect: {
+                                        var t = Transaction(); t.disablesAnimations = true
+                                        withTransaction(t) { selectedManualFaceId = face.id }
+                                    },
+                                    onMove: { rect in queue.updateManualFace(id: face.id, rect: rect) },
+                                    onRemove: {
+                                        queue.removeFace(id: face.id)
+                                        if selectedManualFaceId == face.id { selectedManualFaceId = nil }
+                                    }
+                                )
+                            } else {
+                                let r = cardRect(fromImageRect: face.rect, transform: scrollTransform)
+                                RoundedRectangle(cornerRadius: 6)
+                                    .stroke(face.isHidden ? Color.white.opacity(0.7) : Color.green,
+                                            lineWidth: 2)
+                                    .frame(width: r.width, height: r.height)
+                                    .position(x: r.midX, y: r.midY)
+                                    .allowsHitTesting(false)
+                            }
                         }
                     }
+                    // Edit affordances are a FIT-mode action; while zoomed the whole marker overlay stops
+                    // hit-testing so a manual ellipse can't swallow a pan (a touch falls through to the
+                    // scroll view, which pans). Selection / handles return at fit.
+                    .allowsHitTesting(!zoomed)
                 }
             }
             // The TRIAGE transforms wrap the whole group. They are identity at rest and during a pan
@@ -636,24 +654,12 @@ struct ReviewView: View {
 
     // MARK: gestures
 
-    /// The triage swipe (save/discard/skip/undo). It lives on a transparent overlay ABOVE the scroll
-    /// view that is hit-testable ONLY AT FIT (`!zoomed`); when zoomed the overlay stops taking touches
-    /// so the gesture falls through to the scroll view and PANS instead (zoom/pan is the scroll view's
-    /// job now — build 42). At fit it behaves exactly as build 41: it drives the live save fold off a
-    /// leftward drag and commits an action on release once the threshold is crossed. There is no longer
-    /// any pinch contamination to guard — pinch never reaches this layer.
-    private func triageDragGesture() -> some Gesture {
-        DragGesture()
-            .onChanged { value in
-                drag = value.translation
-                // Drive the save fold LIVE off a leftward drag (CHANGE 1). Rightward/zero -> 0.
-                saveFold = saveDragFold(dragWidth: value.translation.width, threshold: threshold)
-            }
-            .onEnded { value in
-                let action = swipeAction(translation: value.translation, threshold: threshold)
-                commit(action)
-            }
-    }
+    // The triage swipe is no longer a SwiftUI gesture on an overlay (build 42's overlay swallowed the
+    // pinch). It is a single-finger `UIPanGestureRecognizer` ON the scroll view (ZoomableImageView),
+    // reported back through the `onTriageChanged` / `onTriageEnded` / `onTriageCancelled` closures at the
+    // ZoomableImageView call site: changed -> drive `drag` + `saveFold` live; ended -> `commit(action,
+    // seedOffset:)`; cancelled (pinch began mid-drag) -> spring `drag`/`saveFold` back. Nothing
+    // full-area sits over the scroll view, so the native pinch/pan/double-tap are untouched.
 
     /// Reset-zoom (build 42): command the native scroll view back to fit (it animates with
     /// `setZoomScale(1, animated: true)`). A `resetToken` bump is the SwiftUI -> scroll-view channel.
@@ -663,11 +669,22 @@ struct ReviewView: View {
         resetToken += 1
     }
 
-    private func commit(_ action: SwipeAction) {
+    /// Commit a triage action. `seedOffset` is the LIVE release offset when the action came from a SWIPE
+    /// (so the exit animation continues from where the finger let go, fix #2); it is `.zero` for the
+    /// BUTTON path (the exit starts from centre). The swipe path always passes its release translation,
+    /// which already equals the live `drag` (the pan reported it through `onTriageChanged`), so save /
+    /// skip / discard each START their exit at `seedOffset` and travel to their target — matching the
+    /// button animation otherwise. Undo has no live card to continue, so its right-swipe drag is simply
+    /// sprung away before the restored card grows out of the Undo glyph.
+    private func commit(_ action: SwipeAction, seedOffset: CGSize = .zero) {
         // Empty-undo guard (CHANGE 2): if there is nothing to restore (e.g. right after a save, which
         // is not undoable), an Undo does NOTHING — no entry animation, no bump, no haptic. Both the
         // Undo button tap and the right-swipe route through here, so this one guard covers both.
-        if action == .undo, !queue.canUndo { return }
+        if action == .undo, !queue.canUndo {
+            // A right-swipe with nothing to undo must still spring the lingering drag back to rest.
+            if seedOffset != .zero { withAnimation(.spring()) { drag = .zero; saveFold = 0 } }
+            return
+        }
         // Stamp a new generation at the START of every commit (FIX 5). Deferred queue mutations
         // capture this and bail if a newer action has since fired, so a stale completion can't
         // double-mutate the queue.
@@ -757,6 +774,13 @@ struct ReviewView: View {
             // Hide the scroll view and play the absorb on a SwiftUI image of the obscured render
             // (build 42); the swap is invisible at fit.
             triageExitImage = obscuredCache ?? queue.current.flatMap { queue.obscured($0) }
+            // Swipe-exit continuity (fix #2): hand the live release offset to `exitOffset` and zero
+            // `drag` WITHOUT animation, exactly as save does. The card's total offset is unchanged by the
+            // swap (drag + 0 == 0 + drag), so there is no jump; the absorb then animates `exitOffset`
+            // from the release position to the Skip glyph and ENDS exactly there. On the button path
+            // `seedOffset`/`drag` are .zero, so it starts from centre — matching the old button feel.
+            var seed = Transaction(); seed.disablesAnimations = true
+            withTransaction(seed) { exitOffset = drag; drag = .zero }
             let target = skipTravel()
             // Runs for the shared action total so Skip paces with the other three (FIX 3).
             withAnimation(.easeIn(duration: ReviewActionTiming.total)) {
