@@ -12,6 +12,20 @@ func faceOverlayRect(faceRect: CGRect, imageSize: CGSize, in displaySize: CGSize
                   width: faceRect.width * scale, height: faceRect.height * scale)
 }
 
+/// The y of the BOTTOM edge of an image shown `scaledToFit` inside `displaySize`, in display coords
+/// (top-left origin). The image is centred, so it is letterboxed by `(displayH - drawnH)/2` on top and
+/// bottom; the bottom edge sits at `offY + drawnH`. Used by the coral shutter trim (FIX 1) so its flat
+/// line rides exactly on the live viewport's bottom seam rather than on a shutter-derived y. Returns
+/// `displaySize.height` (the container bottom) if the image size is degenerate, so callers degrade to
+/// the container edge rather than a NaN.
+func fittedImageBottomY(imageSize: CGSize, in displaySize: CGSize) -> CGFloat {
+    guard imageSize.width > 0, imageSize.height > 0 else { return displaySize.height }
+    let scale = min(displaySize.width / imageSize.width, displaySize.height / imageSize.height)
+    let drawnH = imageSize.height * scale
+    let offY = (displaySize.height - drawnH) / 2
+    return offY + drawnH
+}
+
 /// Inverse of `faceOverlayRect`'s mapping: a display point (top-left origin) back to a point in image
 /// pixel coordinates (top-left origin), for an image shown `scaledToFit` inside `displaySize`. Used to
 /// turn a tap on empty photo area into the full-res image coordinate that reverse-detection runs at.

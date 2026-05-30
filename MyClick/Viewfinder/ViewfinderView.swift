@@ -12,10 +12,20 @@ import SwiftUI
 /// Geometry is device-tunable (exact placement is dialled in on device):
 /// - `center` is the shutter centre (rect midX, midY from the resolved anchor).
 /// - `radius` is the shutter's radius (rect.width / 2).
-/// - `gap` is a small concentric offset above the shutter rim (~6).
+/// - `gap` is a small concentric offset above the shutter rim (~2 — a tight hug so the cap arc wraps
+///   close to the rim).
 /// - `capHalfAngle` is how far around the top the cap spans from vertical (~62deg); larger = wider,
 ///   flatter-riding cap (the flats sit higher, hugging the upper contour). Kept < 90 so the endpoints
-///   stay ABOVE the equator (flatY < center.y) and the flats never descend onto the button.
+///   stay ABOVE the equator (flatY < center.y) and the flats never descend onto the button. When
+///   `targetFlatY` is supplied (the live viewport's bottom seam), the cap angle is DERIVED from it
+///   instead — see `targetFlatY`.
+/// - `targetFlatY` (FIX 1) is the y the flat line should ride on: the live viewport's bottom edge,
+///   computed by the caller from the displayed image's letterbox math. When non-nil and above the
+///   shutter equator it OVERRIDES `capHalfAngle`: the cap half-angle is derived as
+///   `acos((center.y - flatY)/ringR)` so the arc still meets the flats tangentially (one continuous
+///   contour, arc bulging up, never crossing `center.y`). If the requested seam is at/below the shutter
+///   equator (or the ring can't reach it), it falls back to `capHalfAngle` so the contour stays a
+///   valid up-bulging cap above the button.
 /// Captures the shutter button's actual on-screen frame so the coral trim can anchor to it rather
 /// than a guessed offset (CHANGE 3) — the same anchorPreference -> overlay-coordinate-space pattern
 /// ReviewView uses for the folder/trash targets. The shutter Button tags itself with an
@@ -30,19 +40,43 @@ private struct ShutterCenterKey: PreferenceKey {
 struct ShutterTrim: Shape {
     var center: CGPoint
     var radius: CGFloat
-    var gap: CGFloat = 6              // concentric offset above the shutter rim (device-tunable)
+    var gap: CGFloat = 2              // concentric offset above the shutter rim — tight hug (device-tunable)
     var capHalfAngle: CGFloat = 62    // degrees from vertical that the cap spans on each side (device-tunable)
+    /// FIX 1: the y the flat line should ride on — the live viewport's bottom seam, passed by the
+    /// caller. When non-nil and valid (strictly above the shutter equator and reachable by the ring),
+    /// the cap half-angle is derived from it so the flats land on the seam; otherwise `capHalfAngle`
+    /// is used as the fallback.
+    var targetFlatY: CGFloat? = nil
+
+    /// The effective cap half-angle in DEGREES. When `targetFlatY` is a valid seam above the equator
+    /// and within the ring's reach, derive it as `acos((center.y - flatY)/ringR)` so the arc meets the
+    /// flats tangentially at that y; otherwise fall back to the tunable `capHalfAngle`. Clamped so the
+    /// derived angle stays strictly below 90deg (endpoints above the equator) — if the seam is at/below
+    /// the shutter centre, or so close to the top that it would invert, we keep the fallback cap so the
+    /// contour is always a valid up-bulging cap above the button.
+    func effectiveCapHalfAngleDegrees(ringR: CGFloat) -> CGFloat {
+        guard let flatY = targetFlatY, ringR > 0 else { return capHalfAngle }
+        let dy = center.y - flatY                       // how far the seam sits ABOVE the shutter centre
+        // Reject seams at/below the equator (dy <= 0) and seams the ring can't reach (dy >= ringR, which
+        // would push the flats above the apex and invert the cap). Keep a hair of margin so cos stays in
+        // (0, 1) and the endpoints stay strictly above the equator.
+        guard dy > 0.5, dy < ringR - 0.001 else { return capHalfAngle }
+        let ratio = min(0.9999, max(0.0001, dy / ringR))
+        return acos(ratio) * 180 / .pi
+    }
 
     func path(in rect: CGRect) -> Path {
         var p = Path()
         let ringR = radius + gap
-        let capRad = capHalfAngle * .pi / 180
+        let effCapDeg = effectiveCapHalfAngleDegrees(ringR: ringR)
+        let capRad = effCapDeg * .pi / 180
         // The cap endpoints sit ABOVE the centre, near the shutter top:
         //   x = center.x -/+ ringR*sin(capHalfAngle),  y = center.y - ringR*cos(capHalfAngle).
         // The flat lines run in from the screen edges at EXACTLY that y (`flatY`) and END exactly at
-        // those x's, so each flat meets the arc tangentially with no gap. Because capHalfAngle < 90,
+        // those x's, so each flat meets the arc tangentially with no gap. Because the cap angle is < 90,
         // cos > 0 so flatY < center.y: the whole contour stays above the button's equator and never
-        // crosses it.
+        // crosses it. When `targetFlatY` drove the derivation, `flatY` lands exactly on the requested
+        // viewport seam.
         let cosHalf = cos(capRad)
         let sinHalf = sin(capRad)
         let flatY = center.y - ringR * cosHalf
@@ -63,8 +97,8 @@ struct ShutterTrim: Shape {
         // (`clockwise: true` would sweep the long way UNDER the button — confirmed by ShutterTrimTests.)
         p.addArc(center: center,
                  radius: ringR,
-                 startAngle: .degrees(270 - Double(capHalfAngle)),
-                 endAngle: .degrees(270 + Double(capHalfAngle)),
+                 startAngle: .degrees(270 - Double(effCapDeg)),
+                 endAngle: .degrees(270 + Double(effCapDeg)),
                  clockwise: false)
         // Right flat segment continues from the right endpoint out to the screen edge — same subpath.
         p.addLine(to: CGPoint(x: rect.maxX, y: flatY))
@@ -169,8 +203,19 @@ struct ViewfinderView: View {
             GeometryReader { proxy in
                 if let anchor {
                     let rect = proxy[anchor]
+                    // FIX 1: the flat line should ride on the LIVE viewport's bottom edge, not on a
+                    // shutter-derived y. The live image is shown `scaledToFit` in this same overlay
+                    // space, so compute its drawn bottom seam from its pixel size + the overlay size
+                    // and hand it to the trim as `targetFlatY`. The trim derives the cap angle from it
+                    // (and falls back to its tunable cap if the seam is at/below the shutter equator).
+                    // If no frame is displayed yet, leave it nil so the trim uses its fallback cap.
+                    let seamY: CGFloat? = model.displayImage.map {
+                        fittedImageBottomY(imageSize: CGSize(width: $0.width, height: $0.height),
+                                           in: proxy.size)
+                    }
                     ShutterTrim(center: CGPoint(x: rect.midX, y: rect.midY),
-                                radius: rect.width / 2)
+                                radius: rect.width / 2,
+                                targetFlatY: seamY)
                         .stroke(Color.brandAccent, lineWidth: 2.5)
                 }
             }

@@ -31,6 +31,29 @@ final class ReviewGeometryTests: XCTestCase {
                                displaySize: CGSize(width: 100, height: 100), faces: faces))
     }
 
+    // MARK: - fittedImageBottomY(imageSize:in:) — the live viewport's bottom seam (FIX 1)
+
+    func test_fittedImageBottomY_letterboxedPortraitInSquare() {
+        // 100x200 image scaledToFit in 100x100 -> scale 0.5, drawnH 100, fills the box vertically,
+        // so the bottom edge is at y = 100 (no vertical letterbox).
+        let y = fittedImageBottomY(imageSize: CGSize(width: 100, height: 200),
+                                   in: CGSize(width: 100, height: 100))
+        XCTAssertEqual(y, 100, accuracy: 0.001)
+    }
+
+    func test_fittedImageBottomY_pillarboxedWideImageHasVerticalLetterbox() {
+        // 200x100 image scaledToFit in 100x100 -> scale 0.5, drawnH 50, centred -> offY 25,
+        // bottom edge at 25 + 50 = 75 (the seam sits ABOVE the container bottom).
+        let y = fittedImageBottomY(imageSize: CGSize(width: 200, height: 100),
+                                   in: CGSize(width: 100, height: 100))
+        XCTAssertEqual(y, 75, accuracy: 0.001)
+    }
+
+    func test_fittedImageBottomY_degenerateImageFallsBackToContainerBottom() {
+        let y = fittedImageBottomY(imageSize: .zero, in: CGSize(width: 100, height: 240))
+        XCTAssertEqual(y, 240, accuracy: 0.001)
+    }
+
     // MARK: - imagePoint(fromDisplayPoint:) — inverse of faceOverlayRect's mapping
 
     func test_imagePoint_invertsLetterboxedFit() {
