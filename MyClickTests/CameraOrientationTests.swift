@@ -23,19 +23,19 @@ final class CameraOrientationTests: XCTestCase {
 
     // MARK: Landscape — device-tunable. The test documents intent; changing the table is deliberate.
 
-    func test_landscapeLeft_back_isDown() {
-        XCTAssertEqual(CameraSession.orientation(for: .landscapeLeft, position: .back), .down)
+    func test_landscapeLeft_back_isUp() {
+        XCTAssertEqual(CameraSession.orientation(for: .landscapeLeft, position: .back), .up)
     }
 
-    func test_landscapeLeft_front_isDownMirrored() {
-        XCTAssertEqual(CameraSession.orientation(for: .landscapeLeft, position: .front), .downMirrored)
+    func test_landscapeLeft_front_isUpMirrored() {
+        XCTAssertEqual(CameraSession.orientation(for: .landscapeLeft, position: .front), .upMirrored)
     }
 
-    func test_landscapeRight_back_isUp() {
-        XCTAssertEqual(CameraSession.orientation(for: .landscapeRight, position: .back), .up)
+    func test_landscapeRight_back_isDown() {
+        XCTAssertEqual(CameraSession.orientation(for: .landscapeRight, position: .back), .down)
     }
 
-    func test_landscapeRight_front_isUpMirrored() {
-        XCTAssertEqual(CameraSession.orientation(for: .landscapeRight, position: .front), .upMirrored)
+    func test_landscapeRight_front_isDownMirrored() {
+        XCTAssertEqual(CameraSession.orientation(for: .landscapeRight, position: .front), .downMirrored)
     }
 }

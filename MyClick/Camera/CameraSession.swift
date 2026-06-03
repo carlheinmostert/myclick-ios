@@ -140,10 +140,13 @@ final class CameraSession: NSObject {
             return front ? .leftMirrored : .right
         // LANDSCAPE — DEVICE-TUNABLE (unverifiable in the simulator; Carl confirms on device and
         // flips a single row if a landscape comes out rotated).
+        // Corrected in build 51: build 50's values were the right 180deg-apart pair but assigned
+        // to the wrong landscapes (both came out upside-down on device). Back camera is
+        // evidence-based; front follows by mirror symmetry (still to confirm on device).
         case .landscapeLeft:
-            return front ? .downMirrored : .down
-        case .landscapeRight:
             return front ? .upMirrored : .up
+        case .landscapeRight:
+            return front ? .downMirrored : .down
         // Upside-down is not an allowed UI orientation; unknown -> safe portrait fallback.
         case .portraitUpsideDown:
             return front ? .rightMirrored : .left
