@@ -204,38 +204,24 @@ struct ViewfinderView: View {
                 // Fail-closed: show nothing recognisable until a processed (safe) frame exists.
                 ProgressView().tint(.white)
             }
-            if isLandscape {
-                // LANDSCAPE: Apple-Camera-style trailing vertical bar. The outer HStack's leading
-                // Spacer pushes the control column to hug the trailing edge; inside, the flip button
-                // sits above the vertically-centred shutter and a matching clear balancer below it
-                // (the portrait arrangement rotated 90deg). Padding mirrors the portrait values on
-                // the rotated axes.
+            // Controls live in ONE fixed bottom bar in BOTH orientations (build 53). The interface
+            // rotates with the device, so the bar stays at the gravity-bottom and the glyphs stay
+            // upright on their own; the shutter no longer "flies" to the trailing edge the way the
+            // build-49 landscape reflow made it (Carl: the moving shutter was disconcerting — mirror
+            // Apple's "the controls don't jump around" feel). The whole-frame preview (build 52) is
+            // unchanged. `isLandscape` is still read below to keep the portrait-tuned coral trim
+            // portrait-only.
+            VStack {
+                Spacer()
                 HStack {
+                    flipButton
                     Spacer()
-                    VStack {
-                        flipButton
-                        Spacer()
-                        shutterButton
-                        Spacer()
-                        Color.clear.frame(width: 56, height: 56)   // balances the flip button so the shutter stays centred
-                    }
-                    .padding(.vertical, 28)
-                    .padding(.trailing, 40)
-                }
-            } else {
-                // PORTRAIT: original bottom bar, unchanged.
-                VStack {
+                    shutterButton
                     Spacer()
-                    HStack {
-                        flipButton
-                        Spacer()
-                        shutterButton
-                        Spacer()
-                        Color.clear.frame(width: 56, height: 56)   // balances the flip button so the shutter stays centred
-                    }
-                    .padding(.horizontal, 28)
-                    .padding(.bottom, 40)
+                    Color.clear.frame(width: 56, height: 56)   // balances the flip button so the shutter stays centred
                 }
+                .padding(.horizontal, 28)
+                .padding(.bottom, 40)
             }
         }
         // Coral trim that caps over the shutter's TOP contour (CHANGE 3). Anchored to the shutter
