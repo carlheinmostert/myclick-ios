@@ -1,6 +1,7 @@
 import SwiftUI
 import CoreGraphics
 import QuartzCore
+import UIKit
 import RecognitionKit
 
 /// Owns the live camera, the shared detect-blur trunk, and the shutter path.
@@ -15,6 +16,11 @@ final class ViewfinderModel: NSObject, ObservableObject {
     @Published var lastError: String?
     @Published var processingCount: Int = 0
     @Published var lastCaptureMs: Int?
+    /// Counter-rotation applied to the chrome GLYPHS so they stay upright when the phone is turned.
+    /// The app UI is LOCKED to portrait (the chrome never rotates as a layout, Apple-Camera style), so
+    /// the system won't rotate the glyphs for us — we drive this angle from the physical device
+    /// orientation instead. Updated on the main thread from `UIDevice.orientationDidChangeNotification`.
+    @Published var glyphRotation: Angle = .zero
 
     let store: RosterStore
     let camera = CameraSession()
@@ -62,10 +68,53 @@ final class ViewfinderModel: NSObject, ObservableObject {
         super.init()
         camera.delegate = self
         refreshRoster()
+        startObservingOrientation()
     }
 
     func start() { camera.configure(); camera.start() }
     func stop() { camera.stop() }
+
+    // MARK: Device-orientation -> glyph counter-rotation
+    //
+    // The UI is locked to portrait, so the chrome layout is frozen (Apple-Camera "controls don't jump
+    // around" feel) and the system never rotates the glyphs. We watch the physical device orientation
+    // and counter-rotate the glyphs ourselves so icons/labels stay upright as the phone is turned.
+
+    private var orientationObserver: NSObjectProtocol?
+
+    /// Pure mapping from a device orientation to the glyph counter-rotation angle. Single point of
+    /// change for the landscape sign. TUNABLE: the landscape signs below are starting values — verify in
+    /// the simulator and flip the sign here if a glyph rotates the wrong way. `.faceUp`/`.faceDown`/
+    /// `.unknown`/`.portraitUpsideDown` return nil so the caller KEEPS the previous angle (no flip-flop
+    /// when the phone is laid flat, and we don't honour upside-down since the UI is portrait-locked).
+    static func glyphAngle(for orientation: UIDeviceOrientation) -> Angle? {
+        switch orientation {
+        case .portrait:       return .degrees(0)
+        case .landscapeLeft:  return .degrees(-90)   // home button / Lightning on the RIGHT; DEVICE-TUNABLE sign
+        case .landscapeRight: return .degrees(90)    // home button / Lightning on the LEFT;  DEVICE-TUNABLE sign
+        default:              return nil             // faceUp/faceDown/unknown/portraitUpsideDown: keep previous
+        }
+    }
+
+    private func startObservingOrientation() {
+        UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+        // Seed from the current orientation so we start upright even if no notification fires.
+        if let angle = Self.glyphAngle(for: UIDevice.current.orientation) { glyphRotation = angle }
+        orientationObserver = NotificationCenter.default.addObserver(
+            forName: UIDevice.orientationDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            // queue: .main guarantees this runs on the main thread, where @Published lives.
+            if let angle = Self.glyphAngle(for: UIDevice.current.orientation) {
+                self.glyphRotation = angle
+            }
+        }
+    }
+
+    deinit {
+        if let orientationObserver { NotificationCenter.default.removeObserver(orientationObserver) }
+        UIDevice.current.endGeneratingDeviceOrientationNotifications()
+    }
 
     /// Flip between the rear (photograph others) and front (selfie) cameras.
     func flipCamera() { camera.switchCamera() }

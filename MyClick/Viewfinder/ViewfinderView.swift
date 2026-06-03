@@ -173,6 +173,9 @@ struct ViewfinderView: View {
         Button { model.flipCamera() } label: {
             Image(systemName: "arrow.triangle.2.circlepath.camera")
                 .font(.title2).foregroundStyle(.white).frame(width: 56, height: 56)
+                // Counter-rotate the glyph (not the button frame) so it stays upright in landscape.
+                .rotationEffect(model.glyphRotation)
+                .animation(.easeInOut(duration: 0.25), value: model.glyphRotation)
         }
     }
 
@@ -262,6 +265,9 @@ struct ViewfinderView: View {
                 .foregroundStyle(.white.opacity(0.85))
                 .padding(.horizontal, 6).padding(.vertical, 3)
                 .background(.black.opacity(0.4), in: Capsule())
+                // Keep the label upright when the phone is turned (UI is portrait-locked).
+                .rotationEffect(model.glyphRotation)
+                .animation(.easeInOut(duration: 0.25), value: model.glyphRotation)
                 .padding(.trailing, 14).padding(.bottom, 52)
         }
         .overlay(alignment: .top) {
@@ -278,6 +284,9 @@ struct ViewfinderView: View {
                     .padding(.horizontal, 14).padding(.vertical, 8)
                     .background(Color.brandAccent, in: Capsule())
                 }
+                // Keep the review pill upright when the phone is turned (UI is portrait-locked).
+                .rotationEffect(model.glyphRotation)
+                .animation(.easeInOut(duration: 0.25), value: model.glyphRotation)
                 .padding(.top, 8)
             }
         }
