@@ -265,9 +265,8 @@ struct ViewfinderView: View {
                 .foregroundStyle(.white.opacity(0.85))
                 .padding(.horizontal, 6).padding(.vertical, 3)
                 .background(.black.opacity(0.4), in: Capsule())
-                // Keep the label upright when the phone is turned (UI is portrait-locked).
-                .rotationEffect(model.glyphRotation)
-                .animation(.easeInOut(duration: 0.25), value: model.glyphRotation)
+                // Text labels are NOT counter-rotated (build 56, Carl: text labels shouldn't rotate);
+                // only icon glyphs (e.g. the flip-camera button) spin to stay upright.
                 .padding(.trailing, 14).padding(.bottom, 52)
         }
         .overlay(alignment: .top) {
@@ -284,9 +283,7 @@ struct ViewfinderView: View {
                     .padding(.horizontal, 14).padding(.vertical, 8)
                     .background(Color.brandAccent, in: Capsule())
                 }
-                // Keep the review pill upright when the phone is turned (UI is portrait-locked).
-                .rotationEffect(model.glyphRotation)
-                .animation(.easeInOut(duration: 0.25), value: model.glyphRotation)
+                // Text label -> NOT counter-rotated (build 56, Carl: text labels shouldn't rotate).
                 .padding(.top, 8)
             }
         }
