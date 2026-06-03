@@ -193,6 +193,13 @@ struct ViewfinderView: View {
                             faces: model.recognisedFaces,
                             imageSize: CGSize(width: img.width, height: img.height))
                     }
+                    // Full-bleed the live preview so scaledToFit fits the WHOLE screen, matching the
+                    // black background's .ignoresSafeArea(). Without this the preview is confined to the
+                    // safe area AND pushed below the NavigationStack nav bar; in landscape (a short
+                    // screen) that inset shrank the 4:3 frame badly (build 52 fix). 4:3 in a wide screen
+                    // is still pillarboxed on the sides (we keep .fit, never crop, so no face is hidden).
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .ignoresSafeArea()
             } else {
                 // Fail-closed: show nothing recognisable until a processed (safe) frame exists.
                 ProgressView().tint(.white)
