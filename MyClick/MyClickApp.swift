@@ -19,11 +19,10 @@ struct MyClickApp: App {
                                     onChange: { viewfinder.refreshRoster() }
                                 )
                             } label: {
-                                // Counter-rotate the toolbar glyph so it stays upright in landscape
-                                // (the UI is portrait-locked, so the system won't rotate it for us).
+                                // NOT counter-rotated (build 55): rotating this pill's text just clips
+                                // it inside the fixed-width chip (Carl's device feedback). Left upright in
+                                // the portrait frame; a nicer landscape treatment is a parked follow-up.
                                 Text("People")
-                                    .rotationEffect(viewfinder.glyphRotation)
-                                    .animation(.easeInOut(duration: 0.25), value: viewfinder.glyphRotation)
                             }
                         }
                         ToolbarItem(placement: .topBarTrailing) {
@@ -31,8 +30,6 @@ struct MyClickApp: App {
                                 SettingsView(settings: settings)
                             } label: {
                                 Image(systemName: "gearshape")
-                                    .rotationEffect(viewfinder.glyphRotation)
-                                    .animation(.easeInOut(duration: 0.25), value: viewfinder.glyphRotation)
                             }
                         }
                     }

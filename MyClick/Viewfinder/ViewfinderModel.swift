@@ -90,8 +90,8 @@ final class ViewfinderModel: NSObject, ObservableObject {
     static func glyphAngle(for orientation: UIDeviceOrientation) -> Angle? {
         switch orientation {
         case .portrait:       return .degrees(0)
-        case .landscapeLeft:  return .degrees(-90)   // home button / Lightning on the RIGHT; DEVICE-TUNABLE sign
-        case .landscapeRight: return .degrees(90)    // home button / Lightning on the LEFT;  DEVICE-TUNABLE sign
+        case .landscapeLeft:  return .degrees(90)    // sign flipped (build 55): device feedback showed glyphs upside-down
+        case .landscapeRight: return .degrees(-90)   // sign flipped (build 55): device feedback showed glyphs upside-down
         default:              return nil             // faceUp/faceDown/unknown/portraitUpsideDown: keep previous
         }
     }
